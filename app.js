@@ -1,6 +1,6 @@
 'use strict';
 // Solo codice: dati e piano arrivano dal repo privato, il token resta sul telefono.
-const API = 'https://api.github.com/repos/Goodolbot/actual-widget/contents/data/';
+const API = 'https://api.github.com/repos/Goodolbot/actual-widget/contents/';
 const $ = s => document.querySelector(s);
 const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem('budget.' + k)); return v == null ? d : v; } catch { return d; } };
 const save = (k, v) => localStorage.setItem('budget.' + k, JSON.stringify(v));
@@ -11,19 +11,39 @@ const sum = (a, f) => a.reduce((s, x) => s + f(x), 0);
 let data = load('data', null), view = 'mese', sel = 0, month = null, note = '';
 let edits = load('edits', {}), jars = load('jars', null);
 
-async function getFile(name, token) {
-  const r = await fetch(API + name, { cache: 'no-store', headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github.raw+json' } });
-  if (!r.ok) throw Object.assign(new Error(name), { status: r.status });
+async function getFile(name, token, ref = '') {
+  const r = await fetch(API + name + ref, { cache: 'no-store', headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github.raw+json' } });
+  if (!r.ok) throw Object.assign(new Error(name.split('/').pop()), { status: r.status });
   return r.json();
 }
+const bytes = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+const validKey = k => { try { return bytes(k).length === 32; } catch { return false; } };
+async function open_(box, key) {
+  try {
+    const k = await crypto.subtle.importKey('raw', bytes(key), 'AES-GCM', false, ['decrypt']);
+    return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(box.iv) }, k, bytes(box.data))));
+  } catch { throw Object.assign(new Error('chiave'), { status: 'key' }); }
+}
+let waiting = false; // true finche' GitHub non ha ancora creato il file cifrato
 async function refresh() {
   const token = load('token', null);
   if (!token) return setup();
   try {
-    const [config, history, now] = await Promise.all([getFile('app-config.json', token), getFile('history.json', token), getFile('categories.json', token).catch(() => null)]);
-    data = { config, history, now }; save('data', data); note = '';
+    let box = null;
+    try { box = await getFile('app.enc.json', token, '?ref=app-data'); } catch (e) { if (e.status !== 404) throw e; }
+    if (box) {
+      const key = load('key', null);
+      if (!key) return setup('Manca la chiave dei dati.');
+      data = await open_(box, key); waiting = false;
+    } else {
+      // Passaggio alla versione cifrata: fino al primo giro valgono ancora i vecchi file
+      const [config, history] = await Promise.all([getFile('data/app-config.json', token), getFile('data/history.json', token)]);
+      data = { config, history }; waiting = true;
+    }
+    save('data', data); note = '';
   } catch (e) {
     if (e.status === 401) return setup('Token scaduto o sbagliato: inseriscine uno nuovo.');
+    if (e.status === 'key') return setup('Questa chiave non apre i dati: dev\'essere uguale al secret APP_KEY.');
     if (e.status === 403 || e.status === 404) note = 'GitHub non dà accesso a ' + e.message + ': controlla i permessi del token.';
     else note = 'Sei offline: vedi gli ultimi dati salvati.';
     if (!data) return setup(note);
@@ -47,12 +67,31 @@ function months() {
 function spentIn(m) {
   const h = data.history.months.find(x => x.month === m), out = {};
   for (const e of h ? h.expenses : []) out[e.name] = (out[e.name] || 0) + e.spent;
-  const n = data.now;
-  // Il file del widget e' piu' fresco, ma perde il segno dei rimborsi: in quel caso resta lo storico
-  if (n && n.month === m && Date.parse(n.updatedAt) > Date.parse(data.history.updatedAt))
-    for (const c of n.categories) if (!(out[c.name] < 0)) out[c.name] = c.spent;
   return out;
 }
+// Quanto si puo' mettere via: entrate meno tutto il resto. Nel mese in corso i budget
+// non ancora spesi restano riservati; nei mesi chiusi conta la spesa vera.
+function putAside(m) {
+  const c = data.config, P = plan(), spent = spentIn(m), open = m >= today().slice(0, 7), before = m < c.start;
+  const h = data.history.months.find(x => x.month === m);
+  const got = sum((h ? h.income : []).filter(x => x.name !== 'Starting Balances'), x => x.amount);
+  const income = open ? Math.max(P.income, got) : got;
+  const fix = total(spent, c.fixedCats), inv = total(spent, c.investCats);
+  // Da quando parte il piano, vacanze e spese annuali escono dai salvadanai
+  const jar = (quota, cats) => before ? Math.max(quota, total(spent, cats)) : quota;
+  const parts = [
+    [got > P.income || !open ? 'Entrate arrivate' : 'Entrate previste', income],
+    ['Spese fisse', -(open ? Math.max(c.fixed, fix) : fix)],
+    ['Torta', -sum(c.slices, s => { const v = Math.max(0, total(spent, s.cats)); return open ? Math.max(budgetOf(s), v) : v; })],
+    ['Vacanze', -jar(P.holiday, c.holidayCats)], ['Spese annuali', -jar(c.annual, c.annualCats)],
+    [c.investLabel || 'Investimenti', -(open ? Math.max(c.invest, inv) : inv)],
+  ];
+  const other = sum(Object.entries(spent).filter(([n]) => !known().has(n)), ([, v]) => Math.max(0, v));
+  if (other) parts.push(['Non nel piano', -other]);
+  return { amount: sum(parts, x => x[1]), parts, open };
+}
+const known = () => { const c = data.config; return new Set([...c.slices.flatMap(x => x.cats), ...c.fixedCats, ...c.annualCats, ...c.holidayCats, ...c.investCats, ...c.ignoreCats]); };
+const nextTrip = () => (data.config.trips || []).find(x => x.to >= today());
 const total = (spent, cats) => sum(cats, c => spent[c] || 0);
 function streak() {
   const t = today().slice(0, 7), closed = months().filter(m => m >= data.config.start && m < t).reverse();
@@ -64,14 +103,30 @@ function streak() {
 // ---------- Schermate ----------
 function setup(msg) {
   $('#nav').hidden = true;
-  $('#app').innerHTML = `<h1>Budget</h1><div class="card"><p>Incolla il token GitHub. Resta solo su questo telefono.</p>
-<label class="mut" for="tok">Token</label><input id="tok" type="password" autocomplete="off" placeholder="github_pat_...">
+  $('#app').innerHTML = `<h1>Budget</h1><div class="card"><p>Token e chiave restano solo su questo telefono.</p>
+<label class="mut" for="tok">Token GitHub</label><input id="tok" type="password" autocomplete="off" placeholder="${load('token', null) ? 'già salvato' : 'github_pat_...'}">
+<label class="mut" for="key" style="display:block;margin-top:12px">Chiave dei dati</label><input id="key" type="password" autocomplete="off" placeholder="${load('key', null) ? 'già salvata' : 'se ne hai già una'}">
 <p id="err" class="bad" aria-live="polite">${esc(msg || '')}</p><div class="btns"><button class="btn pri" id="go">Entra</button></div></div>`;
   $('#go').onclick = () => {
-    const t = $('#tok').value.trim();
-    if (!t) { $('#err').textContent = 'Manca il token.'; return; }
-    save('token', t); $('#err').textContent = 'Carico...'; refresh();
+    const t = $('#tok').value.trim(), k = $('#key').value.trim();
+    if (!t && !load('token', null)) { $('#err').textContent = 'Manca il token.'; return; }
+    if (k && !validKey(k)) { $('#err').textContent = 'La chiave non è completa: copiala di nuovo.'; return; }
+    if (t) save('token', t);
+    if (k) save('key', k);
+    $('#err').textContent = 'Carico...'; refresh();
   };
+}
+function keyCard() {
+  if (!waiting) return '';
+  return `<div class="card" id="kc"><b>🔒 Attiva la cifratura</b>${load('key', null) ? `<p class="mut">Copia la chiave e salvala su GitHub come secret APP_KEY e nell'app Password. Poi avvia il workflow.</p><div class="btns"><button class="btn pri" id="kcopy">Copia la chiave</button><button class="btn" id="kre">Ricontrolla</button></div><p class="ok" id="kmsg" aria-live="polite"></p>` : '<p class="mut">Creo una chiave su questo telefono. Con quella i tuoi dati su GitHub diventano illeggibili.</p><div class="btns"><button class="btn pri" id="knew">Crea la chiave</button></div>'}</div>`;
+}
+function bindKeyCard() {
+  if ($('#knew')) $('#knew').onclick = () => { save('key', btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))); draw(); };
+  if ($('#kcopy')) $('#kcopy').onclick = async () => {
+    try { await navigator.clipboard.writeText(load('key', '')); $('#kmsg').textContent = 'Copiata.'; }
+    catch { $('#kmsg').innerHTML = `<input type="text" readonly aria-label="Chiave" value="${esc(load('key', ''))}">`; $('#kmsg input').select(); }
+  };
+  if ($('#kre')) $('#kre').onclick = () => { $('#kmsg').textContent = 'Controllo...'; refresh(); };
 }
 function draw() {
   if (!jars) jars = { annual: 0, holiday: 0, emergency: 0, ...data.config.jars };
@@ -79,6 +134,7 @@ function draw() {
   $('#nav').innerHTML = [['mese', 'Mese'], ['jars', 'Salvadanai'], ['budget', 'Budget']].map(([k, t]) => `<button data-v="${k}" aria-pressed="${view === k}">${t}</button>`).join('');
   $('#nav').querySelectorAll('button').forEach(b => b.onclick = () => { view = b.dataset.v; draw(); scrollTo(0, 0); });
   ({ mese: drawMonth, jars: drawJars, budget: drawBudget })[view]();
+  $('#app').insertAdjacentHTML('afterbegin', keyCard()); bindKeyCard();
   if (note) $('#app').insertAdjacentHTML('afterbegin', `<p class="warn">${esc(note)}</p>`);
 }
 
@@ -87,17 +143,17 @@ const pt = (r, a) => (CX + r * Math.cos(a)).toFixed(1) + ' ' + (CY + r * Math.si
 const wedge = (r, a, b) => `M${CX} ${CY}L${pt(r, a)}A${r} ${r} 0 ${b - a > Math.PI ? 1 : 0} 1 ${pt(r, b)}Z`;
 
 function tripCard() {
-  const t = today(), trip = (data.config.trips || []).find(x => x.to >= t);
+  const t = today(), trip = nextTrip();
   if (!trip) return '';
   const days = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
-  // Conta le spese "Vacanze" dal mese del viaggio in poi: quello gia' pagato prima resta fuori
-  const ms = months().filter(m => m >= trip.from.slice(0, 7) && m <= trip.to.slice(0, 7));
-  const used = sum(ms, m => Math.max(0, total(spentIn(m), data.config.holidayCats))), left = trip.budget - used;
+  const mv = data.movements && data.movements.trips.find(x => x.name === trip.name);
+  const used = mv ? Math.max(0, mv.spent) : 0, left = trip.budget - used;
   const on = t >= trip.from, n = days(on ? t : trip.from, trip.to) + 1;
   return `<div class="card"><div style="display:flex;justify-content:space-between"><b>✈️ ${esc(trip.name)}</b><span class="mut">${on ? `ancora ${n} ${n === 1 ? 'giorno' : 'giorni'}` : `tra ${days(t, trip.from)} giorni`}</span></div>
-<div class="bar"><i style="width:${Math.min(100, used / trip.budget * 100)}%;background:#f47230"></i></div><div class="${left < 0 ? 'bad' : 'mut'}">${left < 0 ? `Sforato di ${eur(-left)}` : `${eur(left)} da spendere, ${eur(left / n)} al giorno`}</div></div>`;
+<div class="bar"><i style="width:${Math.min(100, used / trip.budget * 100)}%;background:#f47230"></i></div><div class="${left < 0 ? 'bad' : 'mut'}">${left < 0 ? `Sforato di ${eur(-left)}` : `${eur(left)} da spendere, ${eur(left / n)} al giorno`}</div>${trip.tag ? `<div class="mut">Conta le vacanze in quelle date e ciò che ha ${esc(trip.tag)} nelle note.</div>` : ''}</div>`;
 }
 
+let showMoves = true;
 function drawMonth() {
   const c = data.config, all = months(); if (!all.includes(month)) month = all[all.length - 1];
   const i = all.indexOf(month), now = month === today().slice(0, 7), n = daysIn(month), d = now ? +today().slice(8) : n, p = d / n;
@@ -118,21 +174,27 @@ function drawMonth() {
   const s = S[sel], left = s.b - s.v, rem = n - d + 1;
   const msg = s.st === 'over' ? `Sforato di ${eur(-left)}` : now ? `Ti restano ${eur(left)}: ${eur(left / rem)} al giorno` : `Avanzati ${eur(left)}`;
   const tot = sum(S, x => x.v), good = S.filter(x => x.st === 'ok').length, k = streak();
-  const known = new Set([...c.slices.flatMap(x => x.cats), ...c.fixedCats, ...c.annualCats, ...c.holidayCats, ...c.investCats, ...c.ignoreCats]);
-  const extra = Object.entries(spent).filter(([name, v]) => v > 0 && !known.has(name));
+  const extra = Object.entries(spent).filter(([name, v]) => v > 0 && !known().has(name));
   const h = data.history.months.find(m => m.month === month), un = h && h.uncategorized;
   const line = (t, v) => `<div class="row"><span class="n">${esc(t)}</span><span class="mut">${v}</span></div>`;
+  const moves = data.movements && data.movements.month === month ? data.movements.list : null;
+  const cents = v => (v < 0 ? '+' : '') + Math.abs(v).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' €';
+  const listOf = cats => moves ? moves.filter(t => cats.includes(t.category)).map(t => `<div class="row"><span class="mut" style="width:52px">${+t.date.slice(8)}/${+t.date.slice(5, 7)}</span><span class="n">${esc(t.name)}</span><span class="${t.amount < 0 ? 'ok' : ''}">${cents(t.amount)}</span></div>`).join('') || '<p class="mut">Nessun movimento.</p>' : '';
+  const fold = (t, v, cats) => moves ? `<details class="row"><summary><span class="n">${esc(t)}</span><span class="mut">${v} ›</span></summary>${listOf(cats)}</details>` : line(t, v);
+  const A = putAside(month), trip = now && nextTrip();
   $('#app').innerHTML = `<div class="top"><button class="arrow" id="prev" aria-label="Mese prima" ${i ? '' : 'disabled'}>‹</button><h1>${label(month)}</h1><button class="arrow" id="next" aria-label="Mese dopo" ${i < all.length - 1 ? '' : 'disabled'}>›</button></div>
 <p class="mut" style="text-align:center;margin:0">${now ? `giorno ${d} di ${n}` : 'mese chiuso'}</p>
+<div class="card" style="text-align:center"><div class="mut">${A.open ? 'Questo mese puoi mettere via' : A.amount < 0 ? 'Hai speso più di quanto è entrato' : 'Potevi mettere via'}</div><div class="big ${A.amount < 0 ? 'bad' : 'ok'}">${eur(A.amount)}</div><div class="mut">${A.amount < 0 ? (A.open ? 'Sei oltre: niente da mettere via.' : '') : trip && today() < trip.from ? `Prima copri ${esc(trip.name)} (${eur(trip.budget)}), il resto alle emergenze.` : A.open ? 'se resti nei budget' : ''}</div><details><summary class="mut">Come lo calcolo ›</summary>${A.parts.map(([t, v]) => line(t, eur(v))).join('')}</details></div>
 <svg viewBox="0 0 340 290" role="img" aria-label="Torta dei budget: speso ${eur(tot)} su ${eur(P.pie)}">${svg}${top}</svg>
-<div class="card" aria-live="polite"><div style="display:flex;justify-content:space-between;font-weight:650"><span>${esc(s.name)}</span><span>${eur(s.v)} su ${eur(s.b)}</span></div><div class="${W[s.st][1]}">${msg}</div></div>
+<div class="card" aria-live="polite"><div style="display:flex;justify-content:space-between;font-weight:650"><span>${esc(s.name)}</span><span>${eur(s.v)} su ${eur(s.b)}</span></div><div class="${W[s.st][1]}">${msg}</div>${moves ? `<details ${showMoves ? 'open' : ''} id="mv"><summary class="mut">Movimenti ›</summary>${listOf(s.cats)}</details>` : ''}</div>
 <div class="card">${S.map((x, j) => `<button class="row ${j === sel ? 'sel' : ''}" data-k="${j}"><span class="dot" style="background:${esc(x.color)}"></span><span class="n">${esc(x.name)}</span><span class="mut">${eur(x.v)} / ${eur(x.b)}</span><span class="st ${W[x.st][1]}" role="img" aria-label="${W[x.st][2]}">${W[x.st][0]}</span></button>`).join('')}</div>
 ${now ? tripCard() : ''}
 <div class="two"><div class="card"><div class="mut">Fette in linea</div><div class="big">${good} su ${S.length}</div></div>
 <div class="card"><div class="mut">Mesi centrati di fila</div><div class="big">${today().slice(0, 7) < c.start ? '–' : k}</div>${today().slice(0, 7) < c.start ? `<div class="mut">si parte a ${label(c.start).split(' ')[0].toLowerCase()}</div>` : ''}</div></div>
-<div class="card"><div class="mut">Fuori dalla torta</div>${line('Spese fisse', `${eur(total(spent, c.fixedCats))} / ${eur(c.fixed)}`)}${line('Spese annuali', eur(total(spent, c.annualCats)))}${line('Vacanze', eur(total(spent, c.holidayCats)))}${line(c.investLabel || 'Investimenti', eur(total(spent, c.investCats)))}${extra.map(([t, v]) => line(t + ' (non nel piano)', eur(v))).join('')}</div>
+<div class="card"><div class="mut">Fuori dalla torta</div>${fold('Spese fisse', `${eur(total(spent, c.fixedCats))} / ${eur(c.fixed)}`, c.fixedCats)}${fold('Spese annuali', eur(total(spent, c.annualCats)), c.annualCats)}${fold('Vacanze', eur(total(spent, c.holidayCats)), c.holidayCats)}${fold(c.investLabel || 'Investimenti', eur(total(spent, c.investCats)), c.investCats)}${extra.map(([t, v]) => fold(t + ' (non nel piano)', eur(v), [t])).join('')}</div>
 ${un && un.count ? `<p class="warn">${un.count} ${un.count === 1 ? 'movimento' : 'movimenti'} senza categoria (${eur(un.total)}): qui non si vedono.</p>` : ''}
-<p class="mut" style="text-align:center">Dati del ${new Date(Math.max(Date.parse(data.history.updatedAt), data.now ? Date.parse(data.now.updatedAt) : 0)).toLocaleString('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</p>`;
+<p class="mut" style="text-align:center">Dati del ${new Date(data.history.updatedAt).toLocaleString('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</p>`;
+  if ($('#mv')) $('#mv').ontoggle = e => { showMoves = e.target.open; };
   $('#prev').onclick = () => { month = all[i - 1]; draw(); };
   $('#next').onclick = () => { month = all[i + 1]; draw(); };
   $('#app').querySelectorAll('[data-k]').forEach(b => b.addEventListener('click', () => { sel = +b.dataset.k; draw(); }));
@@ -169,7 +231,7 @@ function drawBudget() {
 <div class="card">${c.slices.map(s => slider(s.id, s.name, budgetOf(s), Math.max(500, s.typical * 2), `di solito spendi ${eur(s.typical)}`, s.color)).join('')}</div>
 <div class="card">${slider('holiday', 'Vacanze', P.holiday, 800, `più ${eur(c.holidayBonus)} dalla tredicesima`)}${slider('income', 'Entrate del mese', P.income, 6000, 'senza tredicesima ed extra', '', 50)}
 <div class="row"><span class="n">Spese fisse</span><span class="mut">${eur(c.fixed)}</span></div><div class="row"><span class="n">Spese annuali</span><span class="mut">${eur(c.annual)}</span></div><div class="row"><span class="n">${esc(c.investLabel || 'Investimenti')}</span><span class="mut">${eur(c.invest)}</span></div></div>
-<div class="btns"><button class="btn" id="reset">Torna al piano iniziale</button><button class="btn" id="token">Cambia token</button></div>`;
+<div class="btns"><button class="btn" id="reset">Torna al piano iniziale</button><button class="btn" id="token">Token e chiave</button></div>`;
   const upd = () => {
     const q = plan(); $('#rest').textContent = eur(q.rest); $('#rest').className = 'big ' + (q.rest < 0 ? 'bad' : '');
     $('#tot').textContent = q.rest < 0 ? 'Così spendi più di quanto entra' : `Con ${data.config.investLabel || 'gli investimenti'} risparmi ${eur(q.rest + c.invest)}, il ${Math.round((q.rest + c.invest) / q.income * 100)}%`;

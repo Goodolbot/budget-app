@@ -40,6 +40,8 @@ input[type=range]{width:100%;height:32px;accent-color:var(--ink)}
 input[type=password],input[type=number],input[type=text]{width:100%;height:46px;border:1px solid var(--line);border-radius:12px;background:var(--bg);padding:0 12px}
 nav{position:fixed;inset:auto 0 0;background:var(--card);border-top:1px solid var(--line);display:flex;padding:4px 8px env(safe-area-inset-bottom)}
 nav button{flex:1;height:56px;color:var(--mut);font-size:13px}nav button[aria-pressed=true]{color:var(--ink);font-weight:700}
+summary{cursor:pointer;list-style:none;min-height:36px;display:flex;align-items:center;justify-content:center}summary::-webkit-details-marker{display:none}details.row{display:block}details.row summary{justify-content:flex-start;gap:10px}details.row summary .n{flex:1}
+#mv summary{justify-content:flex-start}details .row{text-align:left}
 svg{display:block;width:100%;touch-action:manipulation}svg g{cursor:pointer}
 </style>
 </head>

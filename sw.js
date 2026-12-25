@@ -1,4 +1,4 @@
-const CACHE = 'budget-v1', FILES = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
+const CACHE = 'budget-v2', FILES = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x.startsWith('budget-') && x !== CACHE).map(x => caches.delete(x)))).then(() => self.clients.claim())));
 // Prima la rete, poi la copia salvata. I dati di GitHub non passano mai da qui.
