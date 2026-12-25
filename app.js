@@ -9,7 +9,7 @@ const eur = n => (n < -0.5 ? '−' : '') + Math.abs(Math.round(n)).toLocaleStrin
 const sum = (a, f) => a.reduce((s, x) => s + f(x), 0);
 
 let data = load('data', null), view = 'mese', sel = 0, month = null, note = '';
-let edits = load('edits', {}), jars = load('jars', null);
+let edits = load('edits', {}), adj = load('adj', {}); // adj: correzioni a mano ai salvadanai
 
 async function getFile(name, token, ref = '') {
   const r = await fetch(API + name + ref, { cache: 'no-store', headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github.raw+json' } });
@@ -107,7 +107,7 @@ function putAside(m) {
   if (other) parts.push(['Non nel piano', -other]);
   return { amount: sum(parts, x => x[1]), parts, open };
 }
-const known = () => { const c = data.config; return new Set([...c.slices.flatMap(x => x.cats), ...c.fixedCats, ...c.annualCats, ...c.holidayCats, ...c.investCats, ...c.ignoreCats]); };
+const known = () => { const c = data.config; return new Set([...c.slices.flatMap(x => x.cats), ...c.fixedCats, ...c.annualCats, ...c.holidayCats, ...c.investCats, ...c.ignoreCats, ...(c.depositCats || [])]); };
 const nextTrip = () => (data.config.trips || []).find(x => x.to >= today());
 const total = (spent, cats) => sum(cats, c => spent[c] || 0);
 function streak() {
@@ -146,7 +146,6 @@ function bindKeyCard() {
   if ($('#kre')) $('#kre').onclick = () => { $('#kmsg').textContent = 'Controllo...'; refresh(); };
 }
 function draw() {
-  if (!jars) jars = { annual: 0, holiday: 0, emergency: 0, ...data.config.jars };
   $('#nav').hidden = false;
   $('#nav').innerHTML = [['mese', 'Mese'], ['jars', 'Salvadanai'], ['budget', 'Budget']].map(([k, t]) => `<button data-v="${k}" aria-pressed="${view === k}">${t}</button>`).join('');
   $('#nav').querySelectorAll('button').forEach(b => b.onclick = () => { view = b.dataset.v; draw(); scrollTo(0, 0); });
@@ -218,33 +217,63 @@ ${un && un.count ? `<p class="warn">${un.count} ${un.count === 1 ? 'movimento' :
 }
 
 const CUSHION = 1000;
+// Salvadanai calcolati dai dati: quote maturate meno spese vere, poi verifica col saldo del conto
+function pots() {
+  const c = data.config, P = plan(), base = c.jars || {}, m = today().slice(0, 7);
+  const h = data.history.months.find(x => x.month === m), spent = spentIn(m);
+  const got = sum((h ? h.income : []).filter(x => x.name !== 'Starting Balances'), x => x.amount);
+  const paid = got >= P.income * 0.6; // lo stipendio del mese e' arrivato: finanzia il mese dopo
+  const idx = x => +x.slice(0, 4) * 12 + +x.slice(5), last = idx(m) + (paid ? 1 : 0), n = Math.max(0, last - idx(c.start) + 1);
+  const from = data.history.months.map(x => x.month).filter(x => x >= c.start);
+  const used = cats => sum(from, x => total(spentIn(x), cats));
+  // La quota della tredicesima entra quando arriva lo stipendio di dicembre
+  const bonus = Math.max(0, Math.floor((last - idx(c.start)) / 12)) * c.holidayBonus;
+  const want = {
+    holiday: Math.max(0, (base.holiday || 0) + n * P.holiday + bonus - used(c.holidayCats) + (adj.holiday || 0)),
+    annual: Math.max(0, (base.annual || 0) + n * annualOf() - used(c.annualCats) + (adj.annual || 0)),
+  };
+  const emergency = (base.emergency || 0) + sum(data.history.months, x => total(spentIn(x.month), c.depositCats || [])) + (adj.emergency || 0);
+  const month = c.fixed + P.pie + c.invest;
+  const rest = Math.max(0, c.fixed - total(spent, c.fixedCats)) + Math.max(0, c.invest - total(spent, c.investCats)) + sum(c.slices, s => Math.max(0, budgetOf(s) - Math.max(0, total(spent, s.cats))));
+  const living = rest + (paid ? month : 0);
+  if (!data.account) return { want, real: want, emergency, living, paid, balance: null };
+  // Se i soldi non bastano si toglie in quest'ordine: quota da spostare, Vacanze, Annuali, cuscinetto
+  let left = data.account.balance - living - CUSHION;
+  const free = Math.max(0, left - want.holiday - want.annual);
+  let lack = Math.max(0, want.holiday + want.annual - left);
+  const cut = k => { const x = Math.min(want[k], lack); lack -= x; return want[k] - x; };
+  const real = { holiday: cut('holiday'), annual: cut('annual') };
+  return { want, real, emergency, living, paid, balance: data.account.balance, free, cushion: CUSHION - Math.min(CUSHION, lack), lack: Math.max(0, lack - CUSHION) };
+}
 function yearlyList() {
   const now = +today().slice(5, 7), wait = x => x.month ? (x.month - now + 12) % 12 : 99;
-  const rows = (yearly || []).map((x, i) => ({ ...x, i })).sort((a, b) => wait(a) - wait(b));
-  return `<div style="margin-top:12px">${rows.map(x => `<div class="row"><span class="mut" style="width:34px">${x.month ? MONTHS[x.month - 1] : '–'}</span><span class="n">${esc(x.name)}</span><span>${eur(x.amount)}</span><button class="btn" data-paid="${x.i}" aria-label="Pagata: ${esc(x.name)}">Pagata</button></div>`).join('')}<button class="btn" id="yed" style="margin-top:10px;width:100%">${rows.length ? 'Modifica elenco' : 'Inserisci le spese annuali'}</button><div id="yf" style="margin-top:10px"></div></div>`;
+  const rows = (yearly || []).slice().sort((a, b) => wait(a) - wait(b));
+  return `<details ${rows.length ? '' : 'open'}><summary class="mut">Scadenze ›</summary>${rows.map(x => `<div class="row"><span class="mut" style="width:34px">${x.month ? MONTHS[x.month - 1] : '–'}</span><span class="n">${esc(x.name)}</span><span>${eur(x.amount)}</span></div>`).join('')}<button class="btn" id="yed" style="margin-top:10px;width:100%">${rows.length ? 'Modifica elenco' : 'Inserisci le spese annuali'}</button><div id="yf" style="margin-top:10px"></div></details>`;
 }
 function drawJars() {
-  const c = data.config, P = plan();
+  const c = data.config, P = plan(), X = pots();
   const ess = c.fixed + annualOf() + P.pie; // un mese di vita normale, senza vacanze e investimenti
-  const goal = [1, 3, 6].map(x => x * ess).find(g => jars.emergency < g) || 6 * ess, lvl = [1, 3, 6].filter(x => jars.emergency >= x * ess).length;
-  const J = [
-    ['emergency', '🛟 Emergenze', Math.max(0, P.rest), goal, '#257de0', `Livello ${lvl} di 3 · copre ${(jars.emergency / ess).toLocaleString('it-IT', { maximumFractionDigits: 1 })} mesi di vita normale (${eur(ess)} l'uno) · va sul conto deposito`],
-    ['holiday', '✈️ Vacanze', P.holiday, P.holiday * 12 + c.holidayBonus, '#f47230', `Resta sul conto corrente. Dalla tredicesima: ${eur(c.holidayBonus)}`],
-    ['annual', '🧾 Spese annuali', annualOf(), yearly && yearly.length ? sum(yearly, x => x.amount) : c.annual * 12, '#00b894', yearly && yearly.length ? 'Resta sul conto corrente' : esc(c.annualNote || '')]];
-  $('#app').innerHTML = `<h1>Salvadanai</h1><p class="mut">Il giorno dopo lo stipendio sposta sul deposito la quota delle emergenze, poi segna qui tutte e tre.</p>${J.map(([k, t, m, g, col, sub]) => `<div class="card"><div style="display:flex;justify-content:space-between"><b>${t}</b><span class="mut">obiettivo ${eur(g)}</span></div><div class="big">${eur(jars[k])}</div><div class="bar"><i style="width:${Math.min(100, g ? jars[k] / g * 100 : 0)}%;background:${col}"></i></div><div class="mut">${sub}</div><div class="btns"><button class="btn pri" data-add="${k}" data-m="${m}">+ ${eur(m)}</button><button class="btn" data-set="${k}">Correggi</button></div><div id="f-${k}"></div>${k === 'annual' ? yearlyList() : ''}</div>`).join('')}<div class="card"><div class="mut">Sul conto corrente non scendere sotto</div><div class="big">${eur(CUSHION + jars.holiday + jars.annual)}</div><div class="mut">${eur(CUSHION)} di cuscinetto, più Vacanze e Spese annuali</div></div>`;
-  $('#app').querySelectorAll('[data-paid]').forEach(b => b.onclick = () => { jars.annual = Math.max(0, jars.annual - yearly[b.dataset.paid].amount); save('jars', jars); draw(); });
+  const goal = [1, 3, 6].map(x => x * ess).find(g => X.emergency < g) || 6 * ess, lvl = [1, 3, 6].filter(x => X.emergency >= x * ess).length;
+  const row = (t, v, cls = '') => `<div class="row"><span class="n">${t}</span><span class="${cls}">${eur(v)}</span></div>`;
+  const short = k => X.want[k] - X.real[k] >= 1 ? `<div class="bad">Dovrebbero essere ${eur(X.want[k])}: ne mancano ${eur(X.want[k] - X.real[k])}</div>` : X.balance === null ? '' : '<div class="ok">✓ Ci sono davvero, sul conto corrente</div>';
+  const card = (k, t, v, g, col, sub, extra = '') => `<div class="card"><div style="display:flex;justify-content:space-between"><b>${t}</b><span class="mut">obiettivo ${eur(g)}</span></div><div class="big">${eur(v)}</div><div class="bar"><i style="width:${Math.max(0, Math.min(100, g ? v / g * 100 : 0))}%;background:${col}"></i></div>${sub}${extra}<button class="mut" data-set="${k}" style="padding:0">Correggi a mano</button><div id="f-${k}"></div></div>`;
+  const top = X.balance === null ? '<div class="card"><p class="mut">Il saldo del conto arriva col prossimo aggiornamento dei dati.</p></div>' : `<div class="card"><div class="mut">Adesso puoi spostare sul deposito</div><div class="big ${X.free >= 1 ? 'ok' : ''}">${eur(X.free)}</div><div class="mut">${X.lack >= 1 ? `<span class="bad">Sul conto mancano ${eur(X.lack)} per arrivare al prossimo stipendio.</span>` : X.free >= 1 ? 'Tutto il resto è già coperto' : 'Niente per ora: quello che c\'è sul conto serve'}</div>
+<div style="margin-top:12px" class="mut">Come è diviso il conto corrente</div>${row('Per vivere fino al prossimo stipendio', X.balance - X.free - X.real.holiday - X.real.annual - X.cushion)}${row('✈️ Vacanze', X.real.holiday)}${row('🧾 Spese annuali', X.real.annual)}${row('Cuscinetto', X.cushion)}${row('Da spostare', X.free)}${row('<b>Saldo letto da Actual</b>', X.balance)}</div>`;
+  $('#app').innerHTML = `<h1>Salvadanai</h1>${top}
+${card('emergency', '🛟 Emergenze', X.emergency, goal, '#257de0', `<div class="mut">Livello ${lvl} di 3 · copre ${(X.emergency / ess).toLocaleString('it-IT', { maximumFractionDigits: 1 })} mesi di vita normale (${eur(ess)} l'uno)</div>`, (c.depositCats || []).length ? '' : '<div class="warn">In Actual crea la categoria "Fondo emergenze" e usala per i bonifici al deposito: così salgono da soli.</div>')}
+${card('holiday', '✈️ Vacanze', X.real.holiday, P.holiday * 12 + c.holidayBonus, '#f47230', short('holiday'), `<div class="mut">+${eur(P.holiday)} a ogni stipendio, meno quello che spendi in Vacanze</div>`)}
+${card('annual', '🧾 Spese annuali', X.real.annual, yearly && yearly.length ? sum(yearly, x => x.amount) : c.annual * 12, '#00b894', short('annual'), `<div class="mut">+${eur(annualOf())} a ogni stipendio, meno quello che paghi</div>${yearlyList()}`)}`;
   $('#yed').onclick = () => {
     $('#yf').innerHTML = `<label class="mut" for="yt">Una spesa per riga: nome, importo, mese</label><textarea id="yt" rows="8" placeholder="Bollo 200 maggio">${esc((yearly || []).map(x => `${x.name} ${String(x.amount).replace('.', ',')}${x.month ? ' ' + MONTHS[x.month - 1] : ''}`).join('\n'))}</textarea><p class="bad" id="ye" aria-live="polite" style="margin:4px 0"></p><button class="btn pri" id="ys">Salva elenco</button>`;
     $('#ys').onclick = () => { try { yearly = parseYearly($('#yt').value); save('yearly', yearly); draw(); } catch (e) { $('#ye').textContent = `Non capisco questa riga: ${e.message}`; } };
   };
-  $('#app').querySelectorAll('[data-add]').forEach(b => b.onclick = () => { jars[b.dataset.add] += +b.dataset.m; save('jars', jars); draw(); });
   $('#app').querySelectorAll('[data-set]').forEach(b => b.onclick = () => {
-    const k = b.dataset.set, f = $('#f-' + k);
-    f.innerHTML = `<div style="margin-top:12px"><label class="mut" for="v-${k}">Quanto c'è adesso?</label><input id="v-${k}" type="text" inputmode="decimal" value="${String(jars[k]).replace('.', ',')}"><p class="bad" aria-live="polite" style="margin:4px 0"></p><button class="btn pri">Salva</button></div>`;
+    const k = b.dataset.set, f = $('#f-' + k), cur = k === 'emergency' ? X.emergency : X.want[k];
+    f.innerHTML = `<label class="mut" for="v-${k}">Quanto dovrebbe esserci adesso?</label><input id="v-${k}" type="text" inputmode="decimal" value="${cur.toFixed(2).replace('.', ',')}"><p class="bad" aria-live="polite" style="margin:4px 0"></p><button class="btn pri">Salva</button>`;
     f.querySelector('button').onclick = () => {
       const v = num(f.querySelector('input').value);
       if (!Number.isFinite(v) || v < 0) { f.querySelector('p').textContent = 'Scrivi una cifra, per esempio 1500.'; return; }
-      jars[k] = v; save('jars', jars); draw();
+      adj[k] = (adj[k] || 0) + v - cur; save('adj', adj); draw();
     };
   });
 }
