@@ -8,7 +8,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'
 const eur = n => (n < -0.5 ? '−' : '') + Math.abs(Math.round(n)).toLocaleString('it-IT', { useGrouping: 'always' }) + ' €';
 const sum = (a, f) => a.reduce((s, x) => s + f(x), 0);
 
-let data = load('data', null), view = 'mese', sel = 0, month = null, note = '';
+let data = load('data', null), view = 'mese', sel = -1, showAll = false, grown = false, month = null, note = '';
 let edits = load('edits', {}), adj = load('adj', {}); // adj: correzioni a mano ai salvadanai
 
 async function getFile(name, token, ref = '') {
@@ -135,7 +135,7 @@ function setup(msg) {
 }
 function keyCard() {
   if (!waiting) return '';
-  return `<div class="card" id="kc"><b>🔒 Attiva la cifratura</b>${load('key', null) ? `<p class="mut">Copia la chiave e salvala su GitHub come secret APP_KEY e nell'app Password. Poi avvia il workflow.</p><div class="btns"><button class="btn pri" id="kcopy">Copia la chiave</button><button class="btn" id="kre">Ricontrolla</button></div><p class="ok" id="kmsg" aria-live="polite"></p>` : '<p class="mut">Creo una chiave su questo telefono. Con quella i tuoi dati su GitHub diventano illeggibili.</p><div class="btns"><button class="btn pri" id="knew">Crea la chiave</button></div>'}</div>`;
+  return `<div class="card" id="kc"><b>Attiva la cifratura</b>${load('key', null) ? `<p class="mut">Copia la chiave e salvala su GitHub come secret APP_KEY e nell'app Password. Poi avvia il workflow.</p><div class="btns"><button class="btn pri" id="kcopy">Copia la chiave</button><button class="btn" id="kre">Ricontrolla</button></div><p class="ok" id="kmsg" aria-live="polite"></p>` : '<p class="mut">Creo una chiave su questo telefono. Con quella i tuoi dati su GitHub diventano illeggibili.</p><div class="btns"><button class="btn pri" id="knew">Crea la chiave</button></div>'}</div>`;
 }
 function bindKeyCard() {
   if ($('#knew')) $('#knew').onclick = () => { save('key', btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))); draw(); };
@@ -154,9 +154,48 @@ function draw() {
   if (note) $('#app').insertAdjacentHTML('afterbegin', `<p class="warn">${esc(note)}</p>`);
 }
 
-const CX = 170, CY = 145, R = 124;
-const pt = (r, a) => (CX + r * Math.cos(a)).toFixed(1) + ' ' + (CY + r * Math.sin(a)).toFixed(1);
-const wedge = (r, a, b) => `M${CX} ${CY}L${pt(r, a)}A${r} ${r} 0 ${b - a > Math.PI ? 1 : 0} 1 ${pt(r, b)}Z`;
+const TAU = 2 * Math.PI, C0 = 165, R0 = 70, R = 150;
+const pt = (r, a) => (C0 + r * Math.cos(a)).toFixed(1) + ' ' + (C0 + r * Math.sin(a)).toFixed(1);
+// Spicchio ad anello con spazio costante tra uno e l'altro
+function ring(r1, a, b) {
+  const g1 = 7 / r1, g0 = Math.min(7 / R0, Math.max(0, (b - a) / 2 - 0.01)), big = b - a > Math.PI ? 1 : 0, g = Math.min(g1, Math.max(0, (b - a) / 2 - 0.01));
+  return `M${pt(r1, a + g)}A${r1} ${r1} 0 ${big} 1 ${pt(r1, b - g)}L${pt(R0, b - g0)}A${R0} ${R0} 0 ${big} 0 ${pt(R0, a + g0)}Z`;
+}
+// Il piano salvato ha i colori della prima versione: qui diventano quelli su fondo scuro
+const BRIGHT = { '#f47230': '#ff7a4d', '#257de0': '#4c9dff', '#00b894': '#1fd1a5', '#f2a600': '#ffc53d', '#ee7fac': '#ff86b8', '#008a17': '#7bd957', '#6a4ce2': '#9b87ff' };
+const colorOf = s => BRIGHT[s.color] || s.color;
+
+// Livello: cresce con i mesi di vita normale coperti dal fondo emergenze
+function level(X) {
+  const month = data.config.fixed + annualOf() + plan().pie, steps = [1, 3, 6];
+  const n = steps.filter(x => X.emergency >= x * month).length, goal = (steps[n] || 6) * month;
+  return { n, goal, month, pct: Math.min(100, Math.floor(X.emergency / goal * 100)), next: steps[n] };
+}
+const blocks = pct => `<div class="blk" aria-hidden="true">${Array.from({ length: 12 }, (_, i) => `<i class="${i < Math.round(pct / 100 * 12) ? 'on' : ''}"></i>`).join('')}</div>`;
+const levelCard = X => { const L = level(X); return `<div class="card" style="display:flex;gap:14px;align-items:center"><div class="lv"><span>LIV</span><b>${L.n}</b></div><div style="flex:1"><div style="display:flex;justify-content:space-between"><span>Fondo emergenze</span><b>${L.pct}%</b></div>${blocks(L.pct)}<div class="mut">${L.next ? `Livello ${L.n + 1} a ${eur(L.goal)}` : 'Livello massimo raggiunto'}</div></div></div>`; };
+
+// Missione del mese: la fetta che di solito sfora di piu', da tenere nel budget.
+// Si sceglie una volta e resta quella fino a fine mese.
+let missions = load('missions', {});
+function mission(m) {
+  if (missions[m] || m < data.config.start || m !== today().slice(0, 7)) return missions[m] || null;
+  const past = data.history.months.map(x => x.month).filter(x => x < m && x >= data.config.firstMonth).slice(-3);
+  if (!past.length) return null;
+  const mid = a => a.sort((x, y) => x - y)[Math.floor(a.length / 2)];
+  const prev = missions[past[past.length - 1]], won = prev && data.config.slices.some(s => s.id === prev.id && total(spentIn(past[past.length - 1]), s.cats) <= prev.target + 1);
+  const best = data.config.slices.filter(s => budgetOf(s) > 0 && !(won && s.id === prev.id)).map(s => ({ s, x: mid(past.map(p => Math.max(0, total(spentIn(p), s.cats)))) / budgetOf(s) })).sort((a, b) => b.x - a.x)[0];
+  if (!best) return null;
+  missions[m] = { id: best.s.id, target: budgetOf(best.s) }; save('missions', missions);
+  return missions[m];
+}
+const badges = () => Object.entries(missions).filter(([m, x]) => { const s = data.config.slices.find(y => y.id === x.id); return s && m < today().slice(0, 7) && data.history.months.some(h => h.month === m) && total(spentIn(m), s.cats) <= x.target + 1; }).length;
+function missionCard(m, d, n) {
+  const c = data.config, x = mission(m), s = x && c.slices.find(y => y.id === x.id);
+  if (!s) return m === today().slice(0, 7) && m < c.start ? `<div class="card"><div class="warn" style="font-weight:600">Missione del mese</div><div style="font-size:19px;font-weight:500">La prima parte a ${label(c.start).split(' ')[0].toLowerCase()}</div><div class="mut">Una fetta da tenere nel budget. Se ci riesci, vinci un badge.</div></div>` : '';
+  const v = Math.max(0, total(spentIn(m), s.cats)), lost = v > x.target + 1, fast = !lost && v / x.target > d / n * 1.08, end = m < today().slice(0, 7);
+  const t = lost ? ['bad', end ? 'Non riuscita' : 'Persa per questo mese'] : end ? ['ok', 'Riuscita: +1 badge'] : fast ? ['warn', `Sei a ${eur(v)}: attento`] : ['ok', `Sei a ${eur(v)}: bene così`];
+  return `<div class="card"><div style="display:flex;justify-content:space-between"><span class="warn" style="font-weight:600">Missione del mese</span><span class="mut">${end || lost ? '' : '+1 badge'}</span></div><div style="font-size:19px;font-weight:500">${esc(s.name)} entro ${eur(x.target)}</div><div class="bar"><i style="width:${Math.min(100, v / x.target * 100)}%;background:${esc(colorOf(s))}"></i></div><div class="${t[0]}">${t[1]}</div></div>`;
+}
 
 function tripCard() {
   const t = today(), trip = nextTrip();
@@ -165,8 +204,8 @@ function tripCard() {
   const mv = data.movements && data.movements.trips.find(x => x.name === trip.name);
   const used = mv ? Math.max(0, mv.spent) : 0, left = trip.budget - used;
   const on = t >= trip.from, n = days(on ? t : trip.from, trip.to) + 1;
-  return `<div class="card"><div style="display:flex;justify-content:space-between"><b>✈️ ${esc(trip.name)}</b><span class="mut">${on ? `ancora ${n} ${n === 1 ? 'giorno' : 'giorni'}` : `tra ${days(t, trip.from)} giorni`}</span></div>
-<div class="bar"><i style="width:${Math.min(100, used / trip.budget * 100)}%;background:#f47230"></i></div><div class="${left < 0 ? 'bad' : 'mut'}">${left < 0 ? `Sforato di ${eur(-left)}` : `${eur(left)} da spendere, ${eur(left / n)} al giorno`}</div>${trip.tag ? `<div class="mut">Conta le vacanze in quelle date e ciò che ha ${esc(trip.tag)} nelle note.</div>` : ''}</div>`;
+  return `<div class="card"><div style="display:flex;justify-content:space-between"><b>${esc(trip.name)}</b><span class="mut">${on ? `ancora ${n} ${n === 1 ? 'giorno' : 'giorni'}` : `tra ${days(t, trip.from)} giorni`}</span></div>
+<div class="bar"><i style="width:${Math.min(100, used / trip.budget * 100)}%;background:#ff7a4d"></i></div><div class="${left < 0 ? 'bad' : 'mut'}">${left < 0 ? `Sforato di ${eur(-left)}` : `${eur(left)} da spendere, ${eur(left / n)} al giorno`}</div>${trip.tag ? `<div class="mut">Conta le vacanze in quelle date e ciò che ha ${esc(trip.tag)} nelle note.</div>` : ''}</div>`;
 }
 
 // Previsione: ritmo di questo mese, corretto con quello solito finche' il mese e' giovane.
@@ -181,7 +220,7 @@ function staleCard() {
   const last = data.account && data.account.lastDate, upd = Date.now() - Date.parse(data.history.updatedAt);
   if (last && days(last) >= 5) out.push(`L'ultimo movimento della banca è di ${days(last)} giorni fa: sincronizza Actual.`);
   if (upd > 36 * 36e5) out.push(`GitHub non aggiorna i dati da ${Math.floor(upd / 864e5) || 1} ${upd < 48 * 36e5 ? 'giorno' : 'giorni'}: controlla il workflow.`);
-  return out.length ? `<div class="card warn"><b>⚠️ Dati vecchi</b>${out.map(x => `<div>${x}</div>`).join('')}</div>` : '';
+  return out.length ? `<div class="card warn"><b>Dati vecchi</b>${out.map(x => `<div>${x}</div>`).join('')}</div>` : '';
 }
 // "Posso permettermelo?"
 function afford(amount, id) {
@@ -201,13 +240,11 @@ function afford(amount, id) {
   const miss = over - X.free;
   return ['bad', 'Meglio di no', `${X.real.holiday + X.real.annual >= miss ? `Toglieresti ${eur(miss)} a Vacanze e Spese annuali.` : 'Intaccheresti il cuscinetto del conto corrente.'}${next}`];
 }
-// Sintesi del mese: quanto hai speso della torta e come finira' di questo passo
-function statusCard(S, P, tot, end, days) {
-  const left = P.pie - tot, over = left < -1, fast = !over && end !== null && end > P.pie + 1;
-  const worst = S.map(x => [x.name, x.v - x.b]).filter(x => x[1] >= 1).sort((a, b) => b[1] - a[1]).slice(0, 2);
-  const [cls, title] = over ? ['bad', 'Stai sforando'] : fast ? ['warn', 'Vai un po\' veloce'] : ['ok', 'Sei in linea'];
-  const text = over ? `Hai speso ${eur(-left)} più del budget del mese.` : `Ti restano ${eur(left)}: ${eur(left / days)} al giorno.`;
-  return `<div class="card" style="text-align:center"><div class="big ${cls}">${title}</div><div>${eur(tot)} spesi su ${eur(P.pie)}</div><div class="bar"><i style="width:${Math.min(100, P.pie ? tot / P.pie * 100 : 0)}%;background:currentColor" class="${cls}"></i></div><div class="mut">${text}${end !== null && days > 1 ? ` Di questo passo chiudi a circa ${eur(end)}.` : ''}</div>${worst.length ? `<div class="mut">Pesano di più: ${worst.map(([t, v]) => `${esc(t)} (+${eur(v)})`).join(' e ')}</div>` : ''}</div>`;
+// Sintesi del mese: stato, distanza dal ritmo previsto
+function status(P, tot, end, p) {
+  const over = tot > P.pie + 1, fast = !over && end !== null && end > P.pie + 1, gap = P.pie * p - tot;
+  const [cls, title] = over ? ['bad', 'Stai sforando'] : fast ? ['warn', 'Un po\' veloce'] : ['ok', 'Sei in linea'];
+  return { cls, title, pill: over ? `${eur(tot - P.pie)} di troppo` : gap >= 0 ? `+${eur(gap)} sul ritmo` : `${eur(gap)} sul ritmo` };
 }
 let ask = { amount: '', id: null };
 function bindAfford() {
@@ -230,18 +267,21 @@ function drawMonth() {
     const q = raw > 1 && v < b + 1 ? 1 : raw; // sotto l'euro non e' uno sforamento
     return { ...s, b, v, q, st: q > 1 ? 'over' : now && q > p * 1.08 ? 'fast' : 'ok' };
   });
-  sel = Math.min(sel, S.length - 1);
-  let a = -Math.PI / 2, svg = '', top = '';
-  S.forEach((s, k) => {
-    const e = a + s.b / P.pie * 2 * Math.PI, over = s.q > 1, out = over ? R + 14 : R;
-    const g = `<g data-k="${k}"><path d="${wedge(R, a, e)}" fill="${esc(s.color)}" fill-opacity=".2"/><path d="${wedge(over ? out : R * Math.sqrt(s.q), a, e)}" fill="${esc(s.color)}"/><path d="${wedge(out, a, e)}" fill="none" stroke="${k === sel ? 'var(--ink)' : 'var(--bg)'}" stroke-width="${k === sel ? 3 : 2}" stroke-linejoin="round"/></g>`;
-    if (k === sel) top = g; else svg += g; a = e;
+  if (sel >= S.length) sel = -1;
+  const tot = sum(S, x => x.v), rem = n - d + 1, sized = S.map((s, k) => ({ ...s, k })).filter(s => s.b > 0);
+  let a = -Math.PI / 2, base = '', fill = '';
+  sized.forEach(s => {
+    const e = a + s.b / P.pie * TAU, col = esc(colorOf(s)), r1 = s.q > 1 ? R + 11 : Math.sqrt(R0 * R0 + s.q * (R * R - R0 * R0)), off = sel >= 0 && sel !== s.k;
+    base += `<path data-k="${s.k}" d="${ring(R, a, e)}" fill="${col}" stroke="${col}" opacity=".2"/>`;
+    if (s.q > 0.004) fill += `<path data-k="${s.k}" d="${ring(+r1.toFixed(1), a, e)}" fill="${col}" stroke="${col}" opacity="${off ? 0.4 : 1}"/>`;
+    a = e;
   });
-  const W = { ok: ['✓', 'ok', 'in linea'], fast: ['▲', 'warn', 'corri troppo'], over: ['!', 'bad', 'sforato'] };
-  const s = S[sel], left = s.b - s.v, rem = n - d + 1;
-  const msg = s.st === 'over' ? `Sforato di ${eur(-left)}` : now ? `Ti restano ${eur(left)}: ${eur(left / rem)} al giorno` : `Avanzati ${eur(left)}`;
-  const fc = now && d >= 3 ? forecast(s, s.b, s.v, d, n) : null, all_ = now && d >= 3 ? sum(S, x => forecast(x, x.b, x.v, d, n)) : null;
-  const tot = sum(S, x => x.v), good = S.filter(x => x.st === 'ok').length, k = streak();
+  const fc = x => now && d >= 3 ? forecast(x, x.b, x.v, d, n) : null, end = now && d >= 3 ? sum(S, x => fc(x)) : null;
+  const stat = status(P, tot, end, p), k = streak(), s = S[sel];
+  const midOf = (left, name) => left < -1 ? [eur(-left), name ? 'di troppo' : 'oltre il budget'] : now ? [eur(left / rem), 'al giorno'] : [eur(left), 'avanzati'];
+  const mid = s ? midOf(s.b - s.v, s.name) : midOf(P.pie - tot);
+  const order = S.map((x, j) => ({ ...x, j })).sort((x, y) => (y.b ? y.v / y.b : 9) - (x.b ? x.v / x.b : 9)), shown = showAll ? order : order.slice(0, 3);
+  const tag = { over: ['bad', 'sforato'], fast: ['warn', 'corre un po\''], ok: ['', ''] };
   const extra = Object.entries(spent).filter(([name, v]) => v > 0 && !known().has(name));
   const h = data.history.months.find(m => m.month === month), un = h && h.uncategorized;
   const line = (t, v) => `<div class="row"><span class="n">${esc(t)}</span><span class="mut">${v}</span></div>`;
@@ -250,25 +290,30 @@ function drawMonth() {
   const listOf = cats => moves ? moves.filter(t => cats.includes(t.category)).map(t => `<div class="row"><span class="mut" style="width:52px">${+t.date.slice(8)}/${+t.date.slice(5, 7)}</span><span class="n">${esc(t.name)}</span><span class="${t.amount < 0 ? 'ok' : ''}">${cents(t.amount)}</span></div>`).join('') || '<p class="mut">Nessun movimento.</p>' : '';
   const fold = (t, v, cats) => moves ? `<details class="row"><summary><span class="n">${esc(t)}</span><span class="mut">${v} ›</span></summary>${listOf(cats)}</details>` : line(t, v);
   const A = putAside(month);
-  $('#app').innerHTML = `<div class="top"><button class="arrow" id="prev" aria-label="Mese prima" ${i ? '' : 'disabled'}>‹</button><h1>${label(month)}</h1><button class="arrow" id="next" aria-label="Mese dopo" ${i < all.length - 1 ? '' : 'disabled'}>›</button></div>
-<p class="mut" style="text-align:center;margin:0">${now ? `giorno ${d} di ${n}` : 'mese chiuso'}</p>
-${now ? statusCard(S, P, tot, all_, n - d + 1) : `<div class="card" style="text-align:center"><div class="mut">${A.parts[0][0] === 'Entrate previste' ? 'Dalle entrate previste di' : 'Dalle entrate di'} ${label(month).split(' ')[0].toLowerCase()} (${eur(A.parts[0][1])}) ${A.amount < 0 ? 'ti mancano' : A.open ? 'ti avanzano' : 'ti sono avanzati'}</div><div class="big ${A.amount < 0 ? 'bad' : 'ok'}">${eur(Math.abs(A.amount))}</div><div class="mut">${A.amount < 0 ? (A.open ? 'Niente da mettere via questo mese.' : '') : A.open ? 'da mettere via, se resti nei budget' : ''}</div><details><summary class="mut">Come lo calcolo ›</summary>${A.parts.map(([t, v]) => line(t, eur(v))).join('')}</details></div>`}
-<svg viewBox="0 0 340 290" role="img" aria-label="Torta dei budget: speso ${eur(tot)} su ${eur(P.pie)}">${svg}${top}</svg>
-<div class="card" aria-live="polite"><div style="display:flex;justify-content:space-between;font-weight:650"><span>${esc(s.name)}</span><span>${eur(s.v)} su ${eur(s.b)}</span></div><div class="${W[s.st][1]}">${msg}</div>${fc !== null && d < n ? `<div class="mut">Di questo passo chiudi a circa ${eur(fc)}${fc > s.b + 1 ? `, ${eur(fc - s.b)} sopra` : ', dentro il budget'}</div>` : ''}${moves ? `<details ${showMoves ? 'open' : ''} id="mv"><summary class="mut">Movimenti ›</summary>${listOf(s.cats)}</details>` : ''}</div>
-<div class="card">${S.map((x, j) => `<button class="row ${j === sel ? 'sel' : ''}" data-k="${j}"><span class="dot" style="background:${esc(x.color)}"></span><span class="n">${esc(x.name)}</span><span class="mut">${eur(x.v)} / ${eur(x.b)}</span><span class="st ${W[x.st][1]}" role="img" aria-label="${W[x.st][2]}">${W[x.st][0]}</span></button>`).join('')}</div>
-${now ? `<details class="card" id="af" ${ask.open ? 'open' : ''}><summary style="justify-content:flex-start;font-weight:650">🤔 Posso permettermelo? ›</summary><label class="mut" for="aa">Quanto costa</label><input id="aa" type="text" inputmode="decimal" placeholder="120" value="${esc(ask.amount)}"><label class="mut" for="ac" style="display:block;margin-top:10px">Di che tipo è</label><select id="ac">${c.slices.map((x, j) => `<option value="${esc(x.id)}" ${(ask.id || c.slices[sel].id) === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="holiday" ${ask.id === 'holiday' ? 'selected' : ''}>Vacanze</option></select><div class="btns"><button class="btn pri" id="ag">Vediamo</button></div><div id="ar" aria-live="polite" style="margin-top:10px"></div></details>` : ''}
+  const before = today().slice(0, 7) < c.start;
+  $('#app').innerHTML = `<div class="top"><button class="arrow" id="prev" aria-label="Mese prima" ${i ? '' : 'disabled'}>‹</button><span>${label(month)}${now ? `, giorno ${d}` : ''}</span><button class="arrow" id="next" aria-label="Mese dopo" ${i < all.length - 1 ? '' : 'disabled'}>›</button></div>
+<div class="head"><h1>${now ? stat.title : tot > P.pie + 1 ? 'Fuori budget' : 'Mese centrato'}</h1><span class="pill ${now ? stat.cls : tot > P.pie + 1 ? 'bad' : ''}">${now ? stat.pill : tot > P.pie + 1 ? `${eur(tot - P.pie)} di troppo` : `${eur(P.pie - tot)} avanzati`}</span></div>
+<div class="pie ${grown ? '' : 'grow'}"><svg viewBox="0 0 330 330" stroke-width="7" stroke-linejoin="round" role="img" aria-label="Torta dei budget: spesi ${eur(tot)} su ${eur(P.pie)}">${base}<g class="fill">${fill}</g></svg><button class="mid" id="mid" aria-label="${s ? 'Torna al totale' : 'Totale del mese'}">${s ? `<span style="color:${esc(colorOf(s))};font-weight:600">${esc(s.name)}</span>` : ''}<b style="${s || mid[0].length > 7 ? 'font-size:28px' : ''}">${mid[0]}</b><span>${mid[1]}</span></button></div>
+<div style="display:flex;justify-content:space-between;margin-top:14px"><span>${eur(tot)} spesi</span><span class="mut" style="font-size:16px">${tot > P.pie ? `su ${eur(P.pie)}` : `${eur(P.pie - tot)} rimasti`}</span></div>
+<div class="bar"><i style="width:${Math.min(100, P.pie ? tot / P.pie * 100 : 0)}%;background:${tot > P.pie + 1 ? 'var(--bad)' : 'var(--ink)'}"></i>${now ? `<u style="left:${(p * 100).toFixed(1)}%"></u>` : ''}</div>
+${end !== null && d < n ? `<div class="mut">Di questo passo chiudi a circa ${eur(end)}</div>` : ''}
+${s ? `<div class="card" aria-live="polite"><div style="display:flex;justify-content:space-between;font-weight:600;font-size:18px"><span>${esc(s.name)}</span><span>${eur(s.v)} su ${eur(s.b)}</span></div><div class="${s.st === 'over' ? 'bad' : s.st === 'fast' ? 'warn' : 'ok'}">${s.st === 'over' ? `Sforato di ${eur(s.v - s.b)}` : now ? `Ti restano ${eur(s.b - s.v)}: ${eur((s.b - s.v) / rem)} al giorno` : `Avanzati ${eur(s.b - s.v)}`}</div>${fc(s) !== null && d < n ? `<div class="mut">Di questo passo chiudi a circa ${eur(fc(s))}${fc(s) > s.b + 1 ? `, ${eur(fc(s) - s.b)} sopra` : ', dentro il budget'}</div>` : ''}${moves ? `<details ${showMoves ? 'open' : ''} id="mv"><summary class="mut">Movimenti ›</summary>${listOf(s.cats)}</details>` : ''}</div>` : ''}
+<div class="card" style="padding:6px 18px"><div class="row mut" style="min-height:36px"><span class="n">Fetta</span><span>${now ? 'Ti restano' : 'Avanzati'}</span></div>${shown.map(x => `<button class="row ${x.j === sel ? 'sel' : ''}" data-k="${x.j}" aria-pressed="${x.j === sel}"><span class="dot" style="background:${esc(colorOf(x))}"></span><span class="n">${esc(x.name)}</span><span class="${tag[x.st][0]}" style="font-size:15px">${tag[x.st][1]}</span><b class="v">${eur(x.b - x.v)}</b></button>`).join('')}<button class="row link" id="all" style="justify-content:center">${showAll ? 'Mostra meno' : `Vedi tutte e ${S.length}`}</button></div>
+${now ? `<details class="card" id="af" ${ask.open ? 'open' : ''}><summary>Posso permettermelo?<span>›</span></summary><label class="mut" for="aa">Quanto costa</label><input id="aa" type="text" inputmode="decimal" placeholder="120" value="${esc(ask.amount)}"><label class="mut" for="ac" style="display:block;margin-top:10px">Di che tipo è</label><select id="ac">${c.slices.map((x, j) => `<option value="${esc(x.id)}" ${(ask.id || c.slices[Math.max(0, sel)].id) === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="holiday" ${ask.id === 'holiday' ? 'selected' : ''}>Vacanze</option></select><div class="btns"><button class="btn pri" id="ag">Vediamo</button></div><div id="ar" aria-live="polite" style="margin-top:10px"></div></details>` : ''}
 ${now ? tripCard() : ''}
-<div class="two"><div class="card"><div class="mut">Fette in linea</div><div class="big">${good} su ${S.length}</div></div>
-<div class="card"><div class="mut">Mesi centrati di fila</div><div class="big">${today().slice(0, 7) < c.start ? '–' : k}</div>${today().slice(0, 7) < c.start ? `<div class="mut">si parte a ${label(c.start).split(' ')[0].toLowerCase()}</div>` : ''}</div></div>
+${now ? levelCard(pots()) : ''}${missionCard(month, d, n)}
+${now ? `<div class="two"><div class="card"><div class="mut">Mesi centrati</div><div class="big">${before ? '–' : `${k} di fila`}</div></div><div class="card"><div class="mut">Badge vinti</div><div class="big">${before ? '–' : badges()}</div></div></div>` : `<div class="card"><div class="mut">Entrate di ${label(month).split(' ')[0].toLowerCase()}: ${eur(A.parts[0][1])}. ${A.amount < 0 ? 'Ti sono mancati' : 'Ti sono avanzati'}</div><div class="big ${A.amount < 0 ? 'bad' : 'ok'}">${eur(Math.abs(A.amount))}</div><details><summary class="mut">Come lo calcolo ›</summary>${A.parts.map(([t, v]) => line(t, eur(v))).join('')}</details></div>`}
 <div class="card"><div class="mut">Fuori dalla torta</div>${fold('Spese fisse', `${eur(total(spent, c.fixedCats))} / ${eur(c.fixed)}`, c.fixedCats)}${fold('Spese annuali', eur(total(spent, c.annualCats)), c.annualCats)}${fold('Vacanze', eur(total(spent, c.holidayCats)), c.holidayCats)}${fold(c.investLabel || 'Investimenti', eur(total(spent, c.investCats)), c.investCats)}${extra.map(([t, v]) => fold(t + ' (non nel piano)', eur(v), [t])).join('')}</div>
 ${un && un.count ? `<p class="warn">${un.count} ${un.count === 1 ? 'movimento' : 'movimenti'} senza categoria (${eur(un.total)}): qui non si vedono.</p>` : ''}
 <p class="mut" style="text-align:center">Dati del ${new Date(data.history.updatedAt).toLocaleString('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</p>`;
   if (now) $('#app').insertAdjacentHTML('afterbegin', staleCard());
-  bindAfford();
+  bindAfford(); grown = true;
+  $('#mid').onclick = () => { sel = -1; draw(); };
+  $('#all').onclick = () => { showAll = !showAll; draw(); };
   if ($('#mv')) $('#mv').ontoggle = e => { showMoves = e.target.open; };
-  $('#prev').onclick = () => { month = all[i - 1]; draw(); };
-  $('#next').onclick = () => { month = all[i + 1]; draw(); };
-  $('#app').querySelectorAll('[data-k]').forEach(b => b.addEventListener('click', () => { sel = +b.dataset.k; draw(); }));
+  $('#prev').onclick = () => { month = all[i - 1]; sel = -1; draw(); };
+  $('#next').onclick = () => { month = all[i + 1]; sel = -1; draw(); };
+  $('#app').querySelectorAll('[data-k]').forEach(b => b.addEventListener('click', () => { sel = sel === +b.dataset.k ? -1 : +b.dataset.k; draw(); }));
 }
 
 const CUSHION = 1000;
@@ -305,21 +350,23 @@ function yearlyList() {
   const rows = (yearly || []).slice().sort((a, b) => wait(a) - wait(b));
   return `<details ${rows.length ? '' : 'open'}><summary class="mut">Scadenze ›</summary>${rows.map(x => `<div class="row"><span class="mut" style="width:34px">${x.month ? MONTHS[x.month - 1] : '–'}</span><span class="n">${esc(x.name)}</span><span>${eur(x.amount)}</span></div>`).join('')}<button class="btn" id="yed" style="margin-top:10px;width:100%">${rows.length ? 'Modifica elenco' : 'Inserisci le spese annuali'}</button><div id="yf" style="margin-top:10px"></div></details>`;
 }
-const line_ = (t, v) => `<div class="row"><span class="n">${t}</span><span>${eur(v)}</span></div>`;
-const split = X => `${line_('Per vivere fino al prossimo stipendio', X.balance - X.free - X.real.holiday - X.real.annual - X.cushion)}${line_('✈️ Vacanze', X.real.holiday)}${line_('🧾 Spese annuali', X.real.annual)}${line_('Cuscinetto', X.cushion)}${line_('Da spostare', X.free)}${line_('<b>Saldo letto da Actual</b>', X.balance)}`;
-const moveNote = X => X.lack >= 1 ? `<span class="bad">Sul conto mancano ${eur(X.lack)} per arrivare al prossimo stipendio.</span>` : X.free >= 1 ? 'Budget, vacanze e spese annuali sono già coperti' : 'Niente per ora: quello che c\'è sul conto serve';
-const moveCard = X => `<div class="card" style="text-align:center"><div class="mut">Adesso puoi spostare sul deposito</div><div class="big ${X.free >= 1 ? 'ok' : ''}">${eur(X.free)}</div><div class="mut">${moveNote(X)}</div><details><summary class="mut">Come è diviso il conto corrente ›</summary>${split(X)}</details></div>`;
+const JAR = { live: '#4c9dff', holiday: '#ff7a4d', annual: '#1fd1a5', cushion: '#9b87ff', free: '#74e39a' };
+function moveCard(X) {
+  const parts = [['Per vivere fino al prossimo stipendio', X.balance - X.free - X.real.holiday - X.real.annual - X.cushion, JAR.live], ['Vacanze', X.real.holiday, JAR.holiday], ['Spese annuali', X.real.annual, JAR.annual], ['Cuscinetto', X.cushion, JAR.cushion], ['Da spostare', X.free, JAR.free]];
+  const note = X.lack >= 1 ? `<span class="bad">Sul conto mancano ${eur(X.lack)} per arrivare al prossimo stipendio.</span>` : X.free >= 1 ? 'Budget, vacanze e spese annuali sono già coperti' : 'Niente per ora: quello che c\'è sul conto serve';
+  return `<div class="mut" style="margin-top:14px">Adesso puoi spostare sul deposito</div><div class="hero ${X.free >= 1 ? 'ok' : ''}">${eur(X.free)}</div><div class="mut">${note}</div>
+<div class="card"><div class="mut">Come è diviso il conto corrente</div><div class="seg" aria-hidden="true">${parts.filter(x => x[1] >= 1).map(x => `<i style="flex:${x[1].toFixed(0)};background:${x[2]}"></i>`).join('')}</div>${parts.map(([t, v, col], i) => `<div class="row" ${i ? '' : 'style="border-top:0"'}><span class="dot" style="background:${col}"></span><span class="n">${t}</span><b class="v">${eur(v)}</b></div>`).join('')}<div class="row"><span class="n mut">Saldo letto da Actual</span><b class="v">${eur(X.balance)}</b></div></div>`;
+}
 function drawJars() {
   const c = data.config, P = plan(), X = pots();
-  const ess = c.fixed + annualOf() + P.pie; // un mese di vita normale, senza vacanze e investimenti
-  const goal = [1, 3, 6].map(x => x * ess).find(g => X.emergency < g) || 6 * ess, lvl = [1, 3, 6].filter(x => X.emergency >= x * ess).length;
+  const L = level(X);
   const short = k => X.want[k] - X.real[k] >= 1 ? `<div class="bad">Dovrebbero essere ${eur(X.want[k])}: ne mancano ${eur(X.want[k] - X.real[k])}</div>` : X.balance === null ? '' : '<div class="ok">✓ Ci sono davvero, sul conto corrente</div>';
-  const card = (k, t, v, g, col, sub, extra = '') => `<div class="card"><div style="display:flex;justify-content:space-between"><b>${t}</b><span class="mut">obiettivo ${eur(g)}</span></div><div class="big">${eur(v)}</div><div class="bar"><i style="width:${Math.max(0, Math.min(100, g ? v / g * 100 : 0))}%;background:${col}"></i></div>${sub}${extra}<button class="mut" data-set="${k}" style="padding:0">Correggi a mano</button><div id="f-${k}"></div></div>`;
-  const top = X.balance === null ? '<div class="card"><p class="mut">Il saldo del conto arriva col prossimo aggiornamento dei dati.</p></div>' : moveCard(X).replace('<details>', '<details open>');
+  const card = (k, t, v, g, col, sub) => `<div class="card"><div style="display:flex;justify-content:space-between"><b style="font-weight:600">${t}</b><span class="mut">obiettivo ${eur(g)}</span></div><div class="big">${eur(v)}</div><div class="bar"><i style="width:${Math.max(0, Math.min(100, g ? v / g * 100 : 0))}%;background:${col}"></i></div>${sub}<button class="link" data-set="${k}">Correggi a mano</button><div id="f-${k}"></div></div>`;
+  const top = X.balance === null ? '<div class="card"><p class="mut">Il saldo del conto arriva col prossimo aggiornamento dei dati.</p></div>' : moveCard(X);
   $('#app').innerHTML = `<h1>Salvadanai</h1>${top}
-${card('emergency', '🛟 Emergenze', X.emergency, goal, '#257de0', `<div class="mut">Livello ${lvl} di 3 · copre ${(X.emergency / ess).toLocaleString('it-IT', { maximumFractionDigits: 1 })} mesi di vita normale (${eur(ess)} l'uno)</div>`, (c.depositCats || []).length ? '' : '<div class="warn">In Actual crea la categoria "Fondo emergenze" e usala per i bonifici al deposito: così salgono da soli.</div>')}
-${card('holiday', '✈️ Vacanze', X.real.holiday, P.holiday * 12 + c.holidayBonus, '#f47230', short('holiday'), `<div class="mut">+${eur(P.holiday)} a ogni stipendio, meno quello che spendi in Vacanze</div>`)}
-${card('annual', '🧾 Spese annuali', X.real.annual, yearly && yearly.length ? sum(yearly, x => x.amount) : c.annual * 12, '#00b894', short('annual'), `<div class="mut">+${eur(annualOf())} a ogni stipendio, meno quello che paghi</div>${yearlyList()}`)}`;
+<div class="card"><div style="display:flex;gap:14px;align-items:center"><div class="lv"><span>LIV</span><b>${L.n}</b></div><div style="flex:1"><div class="mut">Fondo emergenze</div><div class="big">${eur(X.emergency)}</div></div></div>${blocks(L.pct)}<div class="mut">${L.next ? `Livello ${L.n + 1} a ${eur(L.goal)}. ` : 'Livello massimo. '}Copre ${(X.emergency / L.month).toLocaleString('it-IT', { maximumFractionDigits: 1 })} mesi di vita normale (${eur(L.month)} l'uno).</div>${(c.depositCats || []).length ? '' : '<div class="warn">In Actual crea la categoria "Fondo emergenze" e usala per i bonifici al deposito: così salgono da soli.</div>'}<button class="link" data-set="emergency">Correggi a mano</button><div id="f-emergency"></div></div>
+${card('holiday', 'Vacanze', X.real.holiday, P.holiday * 12 + c.holidayBonus, JAR.holiday, short('holiday') + `<div class="mut">+${eur(P.holiday)} a ogni stipendio, meno quello che spendi in Vacanze</div>`)}
+${card('annual', 'Spese annuali', X.real.annual, yearly && yearly.length ? sum(yearly, x => x.amount) : c.annual * 12, JAR.annual, short('annual') + `<div class="mut">+${eur(annualOf())} a ogni stipendio, meno quello che paghi</div>${yearlyList()}`)}`;
   $('#yed').onclick = () => {
     $('#yf').innerHTML = `<label class="mut" for="yt">Una spesa per riga: nome, importo, mese</label><textarea id="yt" rows="8" placeholder="Bollo 200 maggio">${esc((yearly || []).map(x => `${x.name} ${String(x.amount).replace('.', ',')}${x.month ? ' ' + MONTHS[x.month - 1] : ''}`).join('\n'))}</textarea><p class="bad" id="ye" aria-live="polite" style="margin:4px 0"></p><button class="btn pri" id="ys">Salva elenco</button>`;
     $('#ys').onclick = () => { try { yearly = parseYearly($('#yt').value); save('yearly', yearly); draw(); } catch (e) { $('#ye').textContent = `Non capisco questa riga: ${e.message}`; } };
@@ -337,18 +384,18 @@ ${card('annual', '🧾 Spese annuali', X.real.annual, yearly && yearly.length ? 
 
 function drawBudget() {
   const c = data.config;
-  const slider = (id, name, v, max, sub, col, step = 10) => `<div style="padding:8px 0"><div style="display:flex;align-items:center;gap:8px">${col ? `<span class="dot" style="background:${esc(col)}"></span>` : ''}<label style="flex:1" for="r-${id}">${esc(name)}</label><b id="o-${id}">${eur(v)}</b></div><input type="range" id="r-${id}" data-id="${id}" min="0" max="${max}" step="${step}" value="${v}"><div class="mut">${sub}</div></div>`;
+  const slider = (id, name, v, max, sub, col, step = 10) => `<div style="padding:8px 0"><div style="display:flex;align-items:center;gap:8px">${col ? `<span class="dot" style="background:${esc(col)}"></span>` : ''}<label style="flex:1;font-size:17px" for="r-${id}">${esc(name)}</label><b id="o-${id}">${eur(v)}</b></div><input type="range" id="r-${id}" data-id="${id}" min="0" max="${max}" step="${step}" value="${v}" style="--c:${esc(col || 'var(--ink)')};--p:${v / max * 100}%"><div class="mut">${sub}</div></div>`;
   const P = plan();
-  $('#app').innerHTML = `<h1>Budget</h1><div class="card" style="position:sticky;top:env(safe-area-inset-top);z-index:1;border:1px solid var(--line)" aria-live="polite"><div class="mut">Alle emergenze ogni mese</div><div class="big" id="rest"></div><div class="mut" id="tot"></div></div>
-<div class="card">${c.slices.map(s => slider(s.id, s.name, budgetOf(s), Math.max(500, s.typical * 2), `di solito spendi ${eur(s.typical)}`, s.color)).join('')}</div>
-<div class="card">${slider('holiday', 'Vacanze', P.holiday, 800, `più ${eur(c.holidayBonus)} dalla tredicesima`)}${slider('income', 'Entrate del mese', P.income, 6000, 'senza tredicesima ed extra', '', 50)}
+  $('#app').innerHTML = `<h1>Budget</h1><div class="card" style="position:sticky;top:calc(env(safe-area-inset-top) + 6px);z-index:1;border:1px solid var(--line);background:var(--soft)" aria-live="polite"><div class="mut">Alle emergenze ogni mese</div><div class="hero" id="rest" style="font-size:42px"></div><div class="mut" id="tot"></div></div>
+<div class="card">${c.slices.map(s => slider(s.id, s.name, budgetOf(s), Math.max(500, s.typical * 2), `di solito spendi ${eur(s.typical)}`, colorOf(s))).join('')}</div>
+<div class="card">${slider('holiday', 'Vacanze', P.holiday, 800, `più ${eur(c.holidayBonus)} dalla tredicesima`, JAR.holiday)}${slider('income', 'Entrate del mese', P.income, 6000, 'senza tredicesima ed extra', '', 50)}
 <div class="row"><span class="n">Spese fisse</span><span class="mut">${eur(c.fixed)}</span></div><div class="row"><span class="n">Spese annuali</span><span class="mut">${eur(annualOf())}</span></div><div class="row"><span class="n">${esc(c.investLabel || 'Investimenti')}</span><span class="mut">${eur(c.invest)}</span></div></div>
 <div class="btns"><button class="btn" id="reset">Torna al piano iniziale</button><button class="btn" id="token">Token e chiave</button></div>`;
   const upd = () => {
-    const q = plan(); $('#rest').textContent = eur(q.rest); $('#rest').className = 'big ' + (q.rest < 0 ? 'bad' : '');
+    const q = plan(); $('#rest').textContent = eur(q.rest); $('#rest').className = 'hero ' + (q.rest < 0 ? 'bad' : '');
     $('#tot').textContent = q.rest < 0 ? 'Così spendi più di quanto entra' : `Con ${data.config.investLabel || 'gli investimenti'} risparmi ${eur(q.rest + c.invest)}, il ${Math.round((q.rest + c.invest) / q.income * 100)}%`;
   };
-  $('#app').querySelectorAll('input').forEach(r => r.oninput = () => { edits[r.dataset.id] = +r.value; $('#o-' + r.dataset.id).textContent = eur(+r.value); save('edits', edits); upd(); });
+  $('#app').querySelectorAll('input').forEach(r => r.oninput = () => { edits[r.dataset.id] = +r.value; r.style.setProperty('--p', r.value / r.max * 100 + '%'); $('#o-' + r.dataset.id).textContent = eur(+r.value); save('edits', edits); upd(); });
   $('#reset').onclick = () => { edits = {}; save('edits', edits); draw(); };
   $('#token').onclick = () => setup();
   upd();
