@@ -55,10 +55,24 @@ async function refresh() {
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const daysIn = m => new Date(+m.slice(0, 4), +m.slice(5), 0).getDate();
 const label = m => { const t = new Date(+m.slice(0, 4), m.slice(5) - 1, 1).toLocaleDateString('it-IT', { month: 'long', year: 'numeric' }); return t[0].toUpperCase() + t.slice(1); };
+const MONTHS = ['gen', 'feb', 'mar', 'apr', 'mag', 'giu', 'lug', 'ago', 'set', 'ott', 'nov', 'dic'];
+const num = t => { t = t.replace(/[€\s]/g, ''); if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.'); else if (/^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, ''); return t === '' ? NaN : Number(t); };
+// Elenco delle spese annuali: una per riga, "nome importo mese" (il mese e' facoltativo)
+let yearly = load('yearly', null);
+function parseYearly(text) {
+  return text.split('\n').map(x => x.trim()).filter(Boolean).map(l => {
+    const m = l.match(/^(.+?)\s+([\d.,]+)\s*€?(?:\s+([a-zà]{3,}))?$/i), amount = m ? num(m[2]) : NaN;
+    const month = m && m[3] ? MONTHS.indexOf(m[3].slice(0, 3).toLowerCase()) + 1 : null;
+    if (!m || !(amount > 0) || month === 0) throw new Error(l);
+    return { name: m[1], amount, month };
+  });
+}
+// Quota mensile arrotondata ai 5 euro superiori
+const annualOf = () => yearly && yearly.length ? Math.ceil(sum(yearly, x => x.amount) / 60) * 5 : data.config.annual;
 const budgetOf = s => edits[s.id] ?? s.budget;
 function plan() {
   const c = data.config, pie = sum(c.slices, budgetOf), holiday = edits.holiday ?? c.holiday, income = edits.income ?? c.income;
-  return { pie, holiday, income, rest: income - c.fixed - c.annual - c.invest - holiday - pie };
+  return { pie, holiday, income, rest: income - c.fixed - annualOf() - c.invest - holiday - pie };
 }
 function months() {
   const list = data.history.months.map(m => m.month).filter(m => m >= data.config.firstMonth), t = today().slice(0, 7);
@@ -83,7 +97,7 @@ function putAside(m) {
     [got > P.income || !open ? 'Entrate arrivate' : 'Entrate previste', income],
     ['Spese fisse', -(open ? Math.max(c.fixed, fix) : fix)],
     ['Torta', -sum(c.slices, s => { const v = total(spent, s.cats); return open ? Math.max(budgetOf(s), v) : v; })],
-    ['Vacanze', -jar(P.holiday, c.holidayCats)], ['Spese annuali', -jar(c.annual, c.annualCats)],
+    ['Vacanze', -jar(P.holiday, c.holidayCats)], ['Spese annuali', -jar(annualOf(), c.annualCats)],
     [c.investLabel || 'Investimenti', -(open ? Math.max(c.invest, inv) : inv)],
   ];
   // Categorie di rimborso: quello che rientra si somma, quello anticipato si toglie
@@ -203,24 +217,33 @@ ${un && un.count ? `<p class="warn">${un.count} ${un.count === 1 ? 'movimento' :
   $('#app').querySelectorAll('[data-k]').forEach(b => b.addEventListener('click', () => { sel = +b.dataset.k; draw(); }));
 }
 
+const CUSHION = 1000;
+function yearlyList() {
+  const now = +today().slice(5, 7), wait = x => x.month ? (x.month - now + 12) % 12 : 99;
+  const rows = (yearly || []).map((x, i) => ({ ...x, i })).sort((a, b) => wait(a) - wait(b));
+  return `<div style="margin-top:12px">${rows.map(x => `<div class="row"><span class="mut" style="width:34px">${x.month ? MONTHS[x.month - 1] : '–'}</span><span class="n">${esc(x.name)}</span><span>${eur(x.amount)}</span><button class="btn" data-paid="${x.i}" aria-label="Pagata: ${esc(x.name)}">Pagata</button></div>`).join('')}<button class="btn" id="yed" style="margin-top:10px;width:100%">${rows.length ? 'Modifica elenco' : 'Inserisci le spese annuali'}</button><div id="yf" style="margin-top:10px"></div></div>`;
+}
 function drawJars() {
   const c = data.config, P = plan();
-  const ess = c.fixed + c.annual + sum(c.slices.filter(s => s.essential), budgetOf);
+  const ess = c.fixed + annualOf() + sum(c.slices.filter(s => s.essential), budgetOf);
   const goal = [1, 3, 6].map(x => x * ess).find(g => jars.emergency < g) || 6 * ess, lvl = [1, 3, 6].filter(x => jars.emergency >= x * ess).length;
   const J = [
-    ['emergency', '🛟 Emergenze', Math.max(0, P.rest), goal, '#257de0', `Livello ${lvl} di 3 · copre ${(jars.emergency / ess).toLocaleString('it-IT', { maximumFractionDigits: 1 })} mesi`],
-    ['holiday', '✈️ Vacanze', P.holiday, P.holiday * 12 + c.holidayBonus, '#f47230', `Prenoti con quello che c'è qui. Dalla tredicesima: ${eur(c.holidayBonus)}`],
-    ['annual', '🧾 Spese annuali', c.annual, c.annual * 12, '#00b894', esc(c.annualNote || '')]];
-  $('#app').innerHTML = `<h1>Salvadanai</h1><p class="mut">Il giorno dopo lo stipendio sposta i soldi, poi segnali qui.</p>${J.map(([k, t, m, g, col, sub]) => `<div class="card"><div style="display:flex;justify-content:space-between"><b>${t}</b><span class="mut">obiettivo ${eur(g)}</span></div><div class="big">${eur(jars[k])}</div><div class="bar"><i style="width:${Math.min(100, g ? jars[k] / g * 100 : 0)}%;background:${col}"></i></div><div class="mut">${sub}</div><div class="btns"><button class="btn pri" data-add="${k}" data-m="${m}">+ ${eur(m)}</button><button class="btn" data-set="${k}">Correggi</button></div><div id="f-${k}"></div></div>`).join('')}`;
+    ['emergency', '🛟 Emergenze', Math.max(0, P.rest), goal, '#257de0', `Livello ${lvl} di 3 · copre ${(jars.emergency / ess).toLocaleString('it-IT', { maximumFractionDigits: 1 })} mesi · va sul conto deposito`],
+    ['holiday', '✈️ Vacanze', P.holiday, P.holiday * 12 + c.holidayBonus, '#f47230', `Resta sul conto corrente. Dalla tredicesima: ${eur(c.holidayBonus)}`],
+    ['annual', '🧾 Spese annuali', annualOf(), yearly && yearly.length ? sum(yearly, x => x.amount) : c.annual * 12, '#00b894', yearly && yearly.length ? 'Resta sul conto corrente' : esc(c.annualNote || '')]];
+  $('#app').innerHTML = `<h1>Salvadanai</h1><p class="mut">Il giorno dopo lo stipendio sposta sul deposito la quota delle emergenze, poi segna qui tutte e tre.</p>${J.map(([k, t, m, g, col, sub]) => `<div class="card"><div style="display:flex;justify-content:space-between"><b>${t}</b><span class="mut">obiettivo ${eur(g)}</span></div><div class="big">${eur(jars[k])}</div><div class="bar"><i style="width:${Math.min(100, g ? jars[k] / g * 100 : 0)}%;background:${col}"></i></div><div class="mut">${sub}</div><div class="btns"><button class="btn pri" data-add="${k}" data-m="${m}">+ ${eur(m)}</button><button class="btn" data-set="${k}">Correggi</button></div><div id="f-${k}"></div>${k === 'annual' ? yearlyList() : ''}</div>`).join('')}<div class="card"><div class="mut">Sul conto corrente non scendere sotto</div><div class="big">${eur(CUSHION + jars.holiday + jars.annual)}</div><div class="mut">${eur(CUSHION)} di cuscinetto, più Vacanze e Spese annuali</div></div>`;
+  $('#app').querySelectorAll('[data-paid]').forEach(b => b.onclick = () => { jars.annual = Math.max(0, jars.annual - yearly[b.dataset.paid].amount); save('jars', jars); draw(); });
+  $('#yed').onclick = () => {
+    $('#yf').innerHTML = `<label class="mut" for="yt">Una spesa per riga: nome, importo, mese</label><textarea id="yt" rows="8" placeholder="Bollo 200 maggio">${esc((yearly || []).map(x => `${x.name} ${String(x.amount).replace('.', ',')}${x.month ? ' ' + MONTHS[x.month - 1] : ''}`).join('\n'))}</textarea><p class="bad" id="ye" aria-live="polite" style="margin:4px 0"></p><button class="btn pri" id="ys">Salva elenco</button>`;
+    $('#ys').onclick = () => { try { yearly = parseYearly($('#yt').value); save('yearly', yearly); draw(); } catch (e) { $('#ye').textContent = `Non capisco questa riga: ${e.message}`; } };
+  };
   $('#app').querySelectorAll('[data-add]').forEach(b => b.onclick = () => { jars[b.dataset.add] += +b.dataset.m; save('jars', jars); draw(); });
   $('#app').querySelectorAll('[data-set]').forEach(b => b.onclick = () => {
     const k = b.dataset.set, f = $('#f-' + k);
     f.innerHTML = `<div style="margin-top:12px"><label class="mut" for="v-${k}">Quanto c'è adesso?</label><input id="v-${k}" type="text" inputmode="decimal" value="${String(jars[k]).replace('.', ',')}"><p class="bad" aria-live="polite" style="margin:4px 0"></p><button class="btn pri">Salva</button></div>`;
     f.querySelector('button').onclick = () => {
-      let t = f.querySelector('input').value.replace(/[€\s]/g, '');
-      if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.'); else if (/^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, '');
-      const v = Number(t);
-      if (t === '' || !Number.isFinite(v) || v < 0) { f.querySelector('p').textContent = 'Scrivi una cifra, per esempio 1500.'; return; }
+      const v = num(f.querySelector('input').value);
+      if (!Number.isFinite(v) || v < 0) { f.querySelector('p').textContent = 'Scrivi una cifra, per esempio 1500.'; return; }
       jars[k] = v; save('jars', jars); draw();
     };
   });
@@ -233,7 +256,7 @@ function drawBudget() {
   $('#app').innerHTML = `<h1>Budget</h1><div class="card" style="position:sticky;top:env(safe-area-inset-top);z-index:1;border:1px solid var(--line)" aria-live="polite"><div class="mut">Alle emergenze ogni mese</div><div class="big" id="rest"></div><div class="mut" id="tot"></div></div>
 <div class="card">${c.slices.map(s => slider(s.id, s.name, budgetOf(s), Math.max(500, s.typical * 2), `di solito spendi ${eur(s.typical)}`, s.color)).join('')}</div>
 <div class="card">${slider('holiday', 'Vacanze', P.holiday, 800, `più ${eur(c.holidayBonus)} dalla tredicesima`)}${slider('income', 'Entrate del mese', P.income, 6000, 'senza tredicesima ed extra', '', 50)}
-<div class="row"><span class="n">Spese fisse</span><span class="mut">${eur(c.fixed)}</span></div><div class="row"><span class="n">Spese annuali</span><span class="mut">${eur(c.annual)}</span></div><div class="row"><span class="n">${esc(c.investLabel || 'Investimenti')}</span><span class="mut">${eur(c.invest)}</span></div></div>
+<div class="row"><span class="n">Spese fisse</span><span class="mut">${eur(c.fixed)}</span></div><div class="row"><span class="n">Spese annuali</span><span class="mut">${eur(annualOf())}</span></div><div class="row"><span class="n">${esc(c.investLabel || 'Investimenti')}</span><span class="mut">${eur(c.invest)}</span></div></div>
 <div class="btns"><button class="btn" id="reset">Torna al piano iniziale</button><button class="btn" id="token">Token e chiave</button></div>`;
   const upd = () => {
     const q = plan(); $('#rest').textContent = eur(q.rest); $('#rest').className = 'big ' + (q.rest < 0 ? 'bad' : '');
