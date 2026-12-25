@@ -225,10 +225,10 @@ function yearlyList() {
 }
 function drawJars() {
   const c = data.config, P = plan();
-  const ess = c.fixed + annualOf() + sum(c.slices.filter(s => s.essential), budgetOf);
+  const ess = c.fixed + annualOf() + P.pie; // un mese di vita normale, senza vacanze e investimenti
   const goal = [1, 3, 6].map(x => x * ess).find(g => jars.emergency < g) || 6 * ess, lvl = [1, 3, 6].filter(x => jars.emergency >= x * ess).length;
   const J = [
-    ['emergency', '🛟 Emergenze', Math.max(0, P.rest), goal, '#257de0', `Livello ${lvl} di 3 · copre ${(jars.emergency / ess).toLocaleString('it-IT', { maximumFractionDigits: 1 })} mesi · va sul conto deposito`],
+    ['emergency', '🛟 Emergenze', Math.max(0, P.rest), goal, '#257de0', `Livello ${lvl} di 3 · copre ${(jars.emergency / ess).toLocaleString('it-IT', { maximumFractionDigits: 1 })} mesi di vita normale (${eur(ess)} l'uno) · va sul conto deposito`],
     ['holiday', '✈️ Vacanze', P.holiday, P.holiday * 12 + c.holidayBonus, '#f47230', `Resta sul conto corrente. Dalla tredicesima: ${eur(c.holidayBonus)}`],
     ['annual', '🧾 Spese annuali', annualOf(), yearly && yearly.length ? sum(yearly, x => x.amount) : c.annual * 12, '#00b894', yearly && yearly.length ? 'Resta sul conto corrente' : esc(c.annualNote || '')]];
   $('#app').innerHTML = `<h1>Salvadanai</h1><p class="mut">Il giorno dopo lo stipendio sposta sul deposito la quota delle emergenze, poi segna qui tutte e tre.</p>${J.map(([k, t, m, g, col, sub]) => `<div class="card"><div style="display:flex;justify-content:space-between"><b>${t}</b><span class="mut">obiettivo ${eur(g)}</span></div><div class="big">${eur(jars[k])}</div><div class="bar"><i style="width:${Math.min(100, g ? jars[k] / g * 100 : 0)}%;background:${col}"></i></div><div class="mut">${sub}</div><div class="btns"><button class="btn pri" data-add="${k}" data-m="${m}">+ ${eur(m)}</button><button class="btn" data-set="${k}">Correggi</button></div><div id="f-${k}"></div>${k === 'annual' ? yearlyList() : ''}</div>`).join('')}<div class="card"><div class="mut">Sul conto corrente non scendere sotto</div><div class="big">${eur(CUSHION + jars.holiday + jars.annual)}</div><div class="mut">${eur(CUSHION)} di cuscinetto, più Vacanze e Spese annuali</div></div>`;
