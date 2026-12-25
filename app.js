@@ -169,6 +169,49 @@ function tripCard() {
 <div class="bar"><i style="width:${Math.min(100, used / trip.budget * 100)}%;background:#f47230"></i></div><div class="${left < 0 ? 'bad' : 'mut'}">${left < 0 ? `Sforato di ${eur(-left)}` : `${eur(left)} da spendere, ${eur(left / n)} al giorno`}</div>${trip.tag ? `<div class="mut">Conta le vacanze in quelle date e ciò che ha ${esc(trip.tag)} nelle note.</div>` : ''}</div>`;
 }
 
+// Previsione: ritmo di questo mese, corretto con quello solito finche' il mese e' giovane.
+// Le spese grosse isolate contano, ma non si ripetono nella proiezione.
+function forecast(s, b, v, d, n) {
+  const mv = data.movements && data.movements.month === today().slice(0, 7) ? data.movements.list.filter(t => s.cats.includes(t.category)) : [];
+  const usual = Math.max(0, v - sum(mv.filter(t => t.amount > b * 0.4), t => t.amount)), w = d / n;
+  return v + (n - d) * (w * usual / d + (1 - w) * (s.typical || b) / n);
+}
+function staleCard() {
+  const days = x => Math.floor((Date.parse(today()) - Date.parse(x)) / 864e5), out = [];
+  const last = data.account && data.account.lastDate, upd = Date.now() - Date.parse(data.history.updatedAt);
+  if (last && days(last) >= 5) out.push(`L'ultimo movimento della banca è di ${days(last)} giorni fa: sincronizza Actual.`);
+  if (upd > 36 * 36e5) out.push(`GitHub non aggiorna i dati da ${Math.floor(upd / 864e5) || 1} ${upd < 48 * 36e5 ? 'giorno' : 'giorni'}: controlla il workflow.`);
+  return out.length ? `<div class="card warn"><b>⚠️ Dati vecchi</b>${out.map(x => `<div>${x}</div>`).join('')}</div>` : '';
+}
+// "Posso permettermelo?"
+function afford(amount, id) {
+  const c = data.config, P = plan(), X = pots(), t = today(), m = t.slice(0, 7), spent = spentIn(m);
+  const wait = over => P.rest > 0 && over >= 1 ? `Il fondo emergenze ritarda di circa ${Math.max(1, Math.round(over / P.rest * 30))} giorni.` : '';
+  if (id === 'holiday') {
+    const trip = nextTrip(), mv = trip && data.movements && data.movements.trips.find(x => x.name === trip.name);
+    const kept = trip ? Math.max(0, trip.budget - (mv ? mv.spent : 0)) : 0, have = Math.max(0, X.real.holiday - kept), over = amount - have;
+    if (over <= 0) return ['ok', 'Sì', `Nel salvadanaio Vacanze restano ${eur(-over)}${kept ? `, oltre ai ${eur(kept)} per ${trip.name}` : ''}.`];
+    const why = `Nel salvadanaio ci sono ${eur(have)} liberi${kept ? `, perché ${eur(kept)} servono per ${trip.name}` : ''}: ne mancano ${eur(over)}.`;
+    return ['bad', 'Non ancora', `${why}${P.holiday ? ` Ci arrivi tra ${Math.ceil(over / P.holiday)} stipendi.` : ''}`];
+  }
+  const s = c.slices.find(x => x.id === id), b = budgetOf(s), left = b - Math.max(0, total(spent, s.cats)), over = amount - Math.max(0, left), n = daysIn(m) - +t.slice(8) + 1;
+  if (amount <= left) return ['ok', 'Sì', `Ci sta in ${s.name}: ti restano ${eur(left - amount)}, cioè ${eur((left - amount) / n)} al giorno.`];
+  const next = amount <= b ? ` Se aspetti il mese prossimo ci sta tutta.` : ` Costa più dell'intera fetta (${eur(b)}).`;
+  if (X.balance === null || over <= X.free) return ['warn', 'Puoi, ma sfori', `${left < 0 ? `${s.name} è già oltre: sfori di altri ${eur(over)}.` : `${s.name} va oltre di ${eur(over)}.`} ${wait(over)}${next}`];
+  const miss = over - X.free;
+  return ['bad', 'Meglio di no', `${X.real.holiday + X.real.annual >= miss ? `Toglieresti ${eur(miss)} a Vacanze e Spese annuali.` : 'Intaccheresti il cuscinetto del conto corrente.'}${next}`];
+}
+let ask = { amount: '', id: null };
+function bindAfford() {
+  const f = $('#af'); if (!f) return;
+  const run = () => {
+    const v = num($('#aa').value), o = $('#ar'); ask = { amount: $('#aa').value, id: $('#ac').value, open: true };
+    if (!Number.isFinite(v) || v <= 0) { o.innerHTML = '<span class="bad">Scrivi quanto costa, per esempio 120.</span>'; return; }
+    const [k, title, text] = afford(v, $('#ac').value); o.innerHTML = `<b class="${k}">${title}</b><div class="mut">${esc(text)}</div>`;
+  };
+  $('#ag').onclick = run; $('#aa').onkeydown = e => { if (e.key === 'Enter') run(); };
+  f.ontoggle = () => { ask.open = f.open; };
+}
 let showMoves = true;
 function drawMonth() {
   const c = data.config, all = months(); if (!all.includes(month)) month = all[all.length - 1];
@@ -189,6 +232,7 @@ function drawMonth() {
   const W = { ok: ['✓', 'ok', 'in linea'], fast: ['▲', 'warn', 'corri troppo'], over: ['!', 'bad', 'sforato'] };
   const s = S[sel], left = s.b - s.v, rem = n - d + 1;
   const msg = s.st === 'over' ? `Sforato di ${eur(-left)}` : now ? `Ti restano ${eur(left)}: ${eur(left / rem)} al giorno` : `Avanzati ${eur(left)}`;
+  const fc = now && d >= 3 ? forecast(s, s.b, s.v, d, n) : null, all_ = now && d >= 3 ? sum(S, x => forecast(x, x.b, x.v, d, n)) : null;
   const tot = sum(S, x => x.v), good = S.filter(x => x.st === 'ok').length, k = streak();
   const extra = Object.entries(spent).filter(([name, v]) => v > 0 && !known().has(name));
   const h = data.history.months.find(m => m.month === month), un = h && h.uncategorized;
@@ -202,14 +246,18 @@ function drawMonth() {
 <p class="mut" style="text-align:center;margin:0">${now ? `giorno ${d} di ${n}` : 'mese chiuso'}</p>
 <div class="card" style="text-align:center"><div class="mut">${A.parts[0][0] === 'Entrate previste' ? 'Dalle entrate previste di' : 'Dalle entrate di'} ${label(month).split(' ')[0].toLowerCase()} (${eur(A.parts[0][1])}) ${A.amount < 0 ? 'ti mancano' : A.open ? 'ti avanzano' : 'ti sono avanzati'}</div><div class="big ${A.amount < 0 ? 'bad' : 'ok'}">${eur(Math.abs(A.amount))}</div><div class="mut">${A.amount < 0 ? (A.open ? 'Niente da mettere via questo mese.' : '') : trip && today() < trip.from ? `Prima copri ${esc(trip.name)} (${eur(trip.budget)}), il resto alle emergenze.` : A.open ? 'da mettere via, se resti nei budget' : ''}</div><details><summary class="mut">Come lo calcolo ›</summary>${A.parts.map(([t, v]) => line(t, eur(v))).join('')}</details></div>
 <svg viewBox="0 0 340 290" role="img" aria-label="Torta dei budget: speso ${eur(tot)} su ${eur(P.pie)}">${svg}${top}</svg>
-<div class="card" aria-live="polite"><div style="display:flex;justify-content:space-between;font-weight:650"><span>${esc(s.name)}</span><span>${eur(s.v)} su ${eur(s.b)}</span></div><div class="${W[s.st][1]}">${msg}</div>${moves ? `<details ${showMoves ? 'open' : ''} id="mv"><summary class="mut">Movimenti ›</summary>${listOf(s.cats)}</details>` : ''}</div>
+<div class="card" aria-live="polite"><div style="display:flex;justify-content:space-between;font-weight:650"><span>${esc(s.name)}</span><span>${eur(s.v)} su ${eur(s.b)}</span></div><div class="${W[s.st][1]}">${msg}</div>${fc !== null && d < n ? `<div class="mut">Di questo passo chiudi a circa ${eur(fc)}${fc > s.b + 1 ? `, ${eur(fc - s.b)} sopra` : ', dentro il budget'}</div>` : ''}${moves ? `<details ${showMoves ? 'open' : ''} id="mv"><summary class="mut">Movimenti ›</summary>${listOf(s.cats)}</details>` : ''}</div>
 <div class="card">${S.map((x, j) => `<button class="row ${j === sel ? 'sel' : ''}" data-k="${j}"><span class="dot" style="background:${esc(x.color)}"></span><span class="n">${esc(x.name)}</span><span class="mut">${eur(x.v)} / ${eur(x.b)}</span><span class="st ${W[x.st][1]}" role="img" aria-label="${W[x.st][2]}">${W[x.st][0]}</span></button>`).join('')}</div>
+${all_ !== null && d < n ? `<div class="card"><div class="mut">Previsione di fine mese per tutta la torta</div><div class="big ${all_ > P.pie + 1 ? 'warn' : 'ok'}">${eur(all_)}</div><div class="mut">su ${eur(P.pie)} di budget</div></div>` : ''}
+${now ? `<details class="card" id="af" ${ask.open ? 'open' : ''}><summary style="justify-content:flex-start;font-weight:650">🤔 Posso permettermelo? ›</summary><label class="mut" for="aa">Quanto costa</label><input id="aa" type="text" inputmode="decimal" placeholder="120" value="${esc(ask.amount)}"><label class="mut" for="ac" style="display:block;margin-top:10px">Di che tipo è</label><select id="ac">${c.slices.map((x, j) => `<option value="${esc(x.id)}" ${(ask.id || c.slices[sel].id) === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="holiday" ${ask.id === 'holiday' ? 'selected' : ''}>Vacanze</option></select><div class="btns"><button class="btn pri" id="ag">Vediamo</button></div><div id="ar" aria-live="polite" style="margin-top:10px"></div></details>` : ''}
 ${now ? tripCard() : ''}
 <div class="two"><div class="card"><div class="mut">Fette in linea</div><div class="big">${good} su ${S.length}</div></div>
 <div class="card"><div class="mut">Mesi centrati di fila</div><div class="big">${today().slice(0, 7) < c.start ? '–' : k}</div>${today().slice(0, 7) < c.start ? `<div class="mut">si parte a ${label(c.start).split(' ')[0].toLowerCase()}</div>` : ''}</div></div>
 <div class="card"><div class="mut">Fuori dalla torta</div>${fold('Spese fisse', `${eur(total(spent, c.fixedCats))} / ${eur(c.fixed)}`, c.fixedCats)}${fold('Spese annuali', eur(total(spent, c.annualCats)), c.annualCats)}${fold('Vacanze', eur(total(spent, c.holidayCats)), c.holidayCats)}${fold(c.investLabel || 'Investimenti', eur(total(spent, c.investCats)), c.investCats)}${extra.map(([t, v]) => fold(t + ' (non nel piano)', eur(v), [t])).join('')}</div>
 ${un && un.count ? `<p class="warn">${un.count} ${un.count === 1 ? 'movimento' : 'movimenti'} senza categoria (${eur(un.total)}): qui non si vedono.</p>` : ''}
 <p class="mut" style="text-align:center">Dati del ${new Date(data.history.updatedAt).toLocaleString('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</p>`;
+  if (now) $('#app').insertAdjacentHTML('afterbegin', staleCard());
+  bindAfford();
   if ($('#mv')) $('#mv').ontoggle = e => { showMoves = e.target.open; };
   $('#prev').onclick = () => { month = all[i - 1]; draw(); };
   $('#next').onclick = () => { month = all[i + 1]; draw(); };
