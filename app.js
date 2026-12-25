@@ -201,6 +201,14 @@ function afford(amount, id) {
   const miss = over - X.free;
   return ['bad', 'Meglio di no', `${X.real.holiday + X.real.annual >= miss ? `Toglieresti ${eur(miss)} a Vacanze e Spese annuali.` : 'Intaccheresti il cuscinetto del conto corrente.'}${next}`];
 }
+// Sintesi del mese: quanto hai speso della torta e come finira' di questo passo
+function statusCard(S, P, tot, end, days) {
+  const left = P.pie - tot, over = left < -1, fast = !over && end !== null && end > P.pie + 1;
+  const worst = S.map(x => [x.name, x.v - x.b]).filter(x => x[1] >= 1).sort((a, b) => b[1] - a[1]).slice(0, 2);
+  const [cls, title] = over ? ['bad', 'Stai sforando'] : fast ? ['warn', 'Vai un po\' veloce'] : ['ok', 'Sei in linea'];
+  const text = over ? `Hai speso ${eur(-left)} più del budget del mese.` : `Ti restano ${eur(left)}: ${eur(left / days)} al giorno.`;
+  return `<div class="card" style="text-align:center"><div class="big ${cls}">${title}</div><div>${eur(tot)} spesi su ${eur(P.pie)}</div><div class="bar"><i style="width:${Math.min(100, P.pie ? tot / P.pie * 100 : 0)}%;background:currentColor" class="${cls}"></i></div><div class="mut">${text}${end !== null && days > 1 ? ` Di questo passo chiudi a circa ${eur(end)}.` : ''}</div>${worst.length ? `<div class="mut">Pesano di più: ${worst.map(([t, v]) => `${esc(t)} (+${eur(v)})`).join(' e ')}</div>` : ''}</div>`;
+}
 let ask = { amount: '', id: null };
 function bindAfford() {
   const f = $('#af'); if (!f) return;
@@ -241,14 +249,13 @@ function drawMonth() {
   const cents = v => (v < 0 ? '+' : '') + Math.abs(v).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' €';
   const listOf = cats => moves ? moves.filter(t => cats.includes(t.category)).map(t => `<div class="row"><span class="mut" style="width:52px">${+t.date.slice(8)}/${+t.date.slice(5, 7)}</span><span class="n">${esc(t.name)}</span><span class="${t.amount < 0 ? 'ok' : ''}">${cents(t.amount)}</span></div>`).join('') || '<p class="mut">Nessun movimento.</p>' : '';
   const fold = (t, v, cats) => moves ? `<details class="row"><summary><span class="n">${esc(t)}</span><span class="mut">${v} ›</span></summary>${listOf(cats)}</details>` : line(t, v);
-  const A = putAside(month), X = pots();
+  const A = putAside(month);
   $('#app').innerHTML = `<div class="top"><button class="arrow" id="prev" aria-label="Mese prima" ${i ? '' : 'disabled'}>‹</button><h1>${label(month)}</h1><button class="arrow" id="next" aria-label="Mese dopo" ${i < all.length - 1 ? '' : 'disabled'}>›</button></div>
 <p class="mut" style="text-align:center;margin:0">${now ? `giorno ${d} di ${n}` : 'mese chiuso'}</p>
-${now && X.balance !== null ? moveCard(X) : `<div class="card" style="text-align:center"><div class="mut">${A.parts[0][0] === 'Entrate previste' ? 'Dalle entrate previste di' : 'Dalle entrate di'} ${label(month).split(' ')[0].toLowerCase()} (${eur(A.parts[0][1])}) ${A.amount < 0 ? 'ti mancano' : A.open ? 'ti avanzano' : 'ti sono avanzati'}</div><div class="big ${A.amount < 0 ? 'bad' : 'ok'}">${eur(Math.abs(A.amount))}</div><div class="mut">${A.amount < 0 ? (A.open ? 'Niente da mettere via questo mese.' : '') : A.open ? 'da mettere via, se resti nei budget' : ''}</div><details><summary class="mut">Come lo calcolo ›</summary>${A.parts.map(([t, v]) => line(t, eur(v))).join('')}</details></div>`}
+${now ? statusCard(S, P, tot, all_, n - d + 1) : `<div class="card" style="text-align:center"><div class="mut">${A.parts[0][0] === 'Entrate previste' ? 'Dalle entrate previste di' : 'Dalle entrate di'} ${label(month).split(' ')[0].toLowerCase()} (${eur(A.parts[0][1])}) ${A.amount < 0 ? 'ti mancano' : A.open ? 'ti avanzano' : 'ti sono avanzati'}</div><div class="big ${A.amount < 0 ? 'bad' : 'ok'}">${eur(Math.abs(A.amount))}</div><div class="mut">${A.amount < 0 ? (A.open ? 'Niente da mettere via questo mese.' : '') : A.open ? 'da mettere via, se resti nei budget' : ''}</div><details><summary class="mut">Come lo calcolo ›</summary>${A.parts.map(([t, v]) => line(t, eur(v))).join('')}</details></div>`}
 <svg viewBox="0 0 340 290" role="img" aria-label="Torta dei budget: speso ${eur(tot)} su ${eur(P.pie)}">${svg}${top}</svg>
 <div class="card" aria-live="polite"><div style="display:flex;justify-content:space-between;font-weight:650"><span>${esc(s.name)}</span><span>${eur(s.v)} su ${eur(s.b)}</span></div><div class="${W[s.st][1]}">${msg}</div>${fc !== null && d < n ? `<div class="mut">Di questo passo chiudi a circa ${eur(fc)}${fc > s.b + 1 ? `, ${eur(fc - s.b)} sopra` : ', dentro il budget'}</div>` : ''}${moves ? `<details ${showMoves ? 'open' : ''} id="mv"><summary class="mut">Movimenti ›</summary>${listOf(s.cats)}</details>` : ''}</div>
 <div class="card">${S.map((x, j) => `<button class="row ${j === sel ? 'sel' : ''}" data-k="${j}"><span class="dot" style="background:${esc(x.color)}"></span><span class="n">${esc(x.name)}</span><span class="mut">${eur(x.v)} / ${eur(x.b)}</span><span class="st ${W[x.st][1]}" role="img" aria-label="${W[x.st][2]}">${W[x.st][0]}</span></button>`).join('')}</div>
-${all_ !== null && d < n ? `<div class="card"><div class="mut">Previsione di fine mese per tutta la torta</div><div class="big ${all_ > P.pie + 1 ? 'warn' : 'ok'}">${eur(all_)}</div><div class="mut">su ${eur(P.pie)} di budget</div></div>` : ''}
 ${now ? `<details class="card" id="af" ${ask.open ? 'open' : ''}><summary style="justify-content:flex-start;font-weight:650">🤔 Posso permettermelo? ›</summary><label class="mut" for="aa">Quanto costa</label><input id="aa" type="text" inputmode="decimal" placeholder="120" value="${esc(ask.amount)}"><label class="mut" for="ac" style="display:block;margin-top:10px">Di che tipo è</label><select id="ac">${c.slices.map((x, j) => `<option value="${esc(x.id)}" ${(ask.id || c.slices[sel].id) === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="holiday" ${ask.id === 'holiday' ? 'selected' : ''}>Vacanze</option></select><div class="btns"><button class="btn pri" id="ag">Vediamo</button></div><div id="ar" aria-live="polite" style="margin-top:10px"></div></details>` : ''}
 ${now ? tripCard() : ''}
 <div class="two"><div class="card"><div class="mut">Fette in linea</div><div class="big">${good} su ${S.length}</div></div>
