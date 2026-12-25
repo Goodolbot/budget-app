@@ -82,10 +82,13 @@ function putAside(m) {
   const parts = [
     [got > P.income || !open ? 'Entrate arrivate' : 'Entrate previste', income],
     ['Spese fisse', -(open ? Math.max(c.fixed, fix) : fix)],
-    ['Torta', -sum(c.slices, s => { const v = Math.max(0, total(spent, s.cats)); return open ? Math.max(budgetOf(s), v) : v; })],
+    ['Torta', -sum(c.slices, s => { const v = total(spent, s.cats); return open ? Math.max(budgetOf(s), v) : v; })],
     ['Vacanze', -jar(P.holiday, c.holidayCats)], ['Spese annuali', -jar(c.annual, c.annualCats)],
     [c.investLabel || 'Investimenti', -(open ? Math.max(c.invest, inv) : inv)],
   ];
+  // Categorie di rimborso: quello che rientra si somma, quello anticipato si toglie
+  const back = -total(spent, c.ignoreCats);
+  if (Math.abs(back) >= 0.5) parts.push([back > 0 ? 'Rimborsi ricevuti' : 'Anticipi da farti rimborsare', back]);
   const other = sum(Object.entries(spent).filter(([n]) => !known().has(n)), ([, v]) => Math.max(0, v));
   if (other) parts.push(['Non nel piano', -other]);
   return { amount: sum(parts, x => x[1]), parts, open };
