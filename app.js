@@ -354,7 +354,13 @@ function drawBudget() {
   upd();
 }
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator) {
+  // Quando esce una versione nuova l'app si ricarica da sola
+  const had = !!navigator.serviceWorker.controller;
+  let done = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !done) { done = true; location.reload(); } });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); })).catch(() => {});
+}
 document.addEventListener('visibilitychange', () => { if (!document.hidden && load('token', null) && data && view === 'mese') refresh(); });
 if (data) draw();
 refresh();
