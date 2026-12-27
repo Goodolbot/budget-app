@@ -234,8 +234,12 @@ function afford(amount, id) {
     return ['bad', 'Non ancora', `${why}${P.holiday ? ` Ci arrivi tra ${Math.ceil(over / P.holiday)} stipendi.` : ''}`];
   }
   const s = c.slices.find(x => x.id === id), b = budgetOf(s), left = b - Math.max(0, total(spent, s.cats)), over = amount - Math.max(0, left), n = daysIn(m) - +t.slice(8) + 1;
-  if (amount <= left) return ['ok', 'Sì', `Ci sta in ${s.name}: ti restano ${eur(left - amount)}, cioè ${eur((left - amount) / n)} al giorno.`];
+  // La fetta da sola non basta: conta anche quanto resta nel mese intero
+  const all = P.pie - sum(c.slices, x => Math.max(0, total(spent, x.cats))), broke = all < -1;
+  if (amount <= left && amount <= all) return ['ok', 'Sì', `Ci sta in ${s.name}: ti restano ${eur(left - amount)}, cioè ${eur((left - amount) / n)} al giorno.`];
   const next = amount <= b ? ` Se aspetti il mese prossimo ci sta tutta.` : ` Costa più dell'intera fetta (${eur(b)}).`;
+  if (broke) return ['bad', 'Meglio di no', `Questo mese sei già oltre di ${eur(-all)}${amount <= left ? `, anche se in ${s.name} restano ${eur(left)}` : ''}.${next}`];
+  if (amount <= left) return ['warn', 'Puoi, ma sfori', `In ${s.name} ci sta, ma nel mese restano solo ${eur(Math.max(0, all))}: andresti oltre di ${eur(amount - Math.max(0, all))}.${next}`];
   if (X.balance === null || over <= X.free) return ['warn', 'Puoi, ma sfori', `${left < 0 ? `${s.name} è già oltre: sfori di altri ${eur(over)}.` : `${s.name} va oltre di ${eur(over)}.`} ${wait(over)}${next}`];
   const miss = over - X.free;
   return ['bad', 'Meglio di no', `${X.real.holiday + X.real.annual >= miss ? `Toglieresti ${eur(miss)} a Vacanze e Spese annuali.` : 'Intaccheresti il cuscinetto del conto corrente.'}${next}`];
