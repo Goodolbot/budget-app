@@ -219,7 +219,7 @@ function streak() {
 // ---------- Schermate ----------
 function setup(msg) {
   $('#nav').hidden = true;
-  $('#app').innerHTML = `<h1>Budget</h1><div class="card"><p>Token e chiave restano solo su questo dispositivo.</p>
+  $('#app').innerHTML = `<h1 class="su">Budget</h1><div class="card su"><p>Token e chiave restano solo su questo dispositivo.</p>
 <label class="mut" for="tok">Token GitHub</label><input id="tok" type="password" autocomplete="off" placeholder="${load('token', null) ? 'già salvato' : 'github_pat_...'}">
 <label class="mut" for="key" style="display:block;margin-top:12px">Chiave dei dati</label><input id="key" type="password" autocomplete="off" placeholder="${load('key', null) ? 'già salvata' : 'se ne hai già una'}">
 <p id="err" class="bad" aria-live="polite">${esc(msg || '')}</p><div class="btns"><button class="btn pri" id="go">Entra</button></div></div>`;
@@ -492,7 +492,7 @@ function drawBudget() {
 <div class="card">${c.slices.map(s => slider(s.id, s.name, budgetOf(s), Math.max(500, s.typical * 2), `di solito spendi ${eur(s.typical)}`, colorOf(s))).join('')}</div>
 <div class="card">${slider('holiday', 'Vacanze', P.holiday, 800, `più ${eur(c.holidayBonus)} dalla tredicesima`, JAR.holiday)}${slider('income', 'Entrate del mese', P.income, 6000, 'senza tredicesima ed extra', '', 50)}
 <div class="row"><span class="n">Spese fisse</span><span class="mut">${eur(c.fixed)}</span></div><div class="row"><span class="n">Spese annuali</span><span class="mut">${eur(annualOf())}</span></div><div class="row"><span class="n">${esc(c.investLabel || 'Investimenti')}</span><span class="mut">${eur(c.invest)}</span></div></div>
-<div class="btns"><button class="btn" id="reset">Torna al piano iniziale</button><button class="btn" id="token">Token e chiave</button></div>`;
+<div class="btns"><button class="btn" id="reset">Torna al piano iniziale</button><button class="btn" id="token">Token e chiave</button></div>${load('key', null) ? '<div class="btns"><button class="btn" id="kcp">Copia la chiave dei dati</button></div><p class="mut" id="kcm" aria-live="polite"></p>' : ''}`;
   const upd = () => {
     const q = plan(); $('#rest').textContent = eur(q.rest); $('#rest').className = 'hero ' + (q.rest < 0 ? 'bad' : '');
     $('#tot').textContent = q.rest < 0 ? 'Così spendi più di quanto entra' : `Con ${data.config.investLabel || 'gli investimenti'} risparmi ${eur(q.rest + c.invest)}, il ${Math.round((q.rest + c.invest) / q.income * 100)}%`;
@@ -500,6 +500,10 @@ function drawBudget() {
   $('#app').querySelectorAll('input').forEach(r => r.oninput = () => { edits[r.dataset.id] = +r.value; r.style.setProperty('--p', r.value / r.max * 100 + '%'); $('#o-' + r.dataset.id).textContent = eur(+r.value); save('edits', edits); upd(); });
   $('#reset').onclick = () => { edits = {}; save('edits', edits); draw(); };
   $('#token').onclick = () => setup();
+  if ($('#kcp')) $('#kcp').onclick = async () => {
+    try { await navigator.clipboard.writeText(load('key', '')); $('#kcm').textContent = 'Copiata. Salvala nell\'app Password e non mandarla in chat.'; }
+    catch { $('#kcm').innerHTML = `<input type="text" readonly aria-label="Chiave" value="${esc(load('key', ''))}">`; $('#kcm input').select(); }
+  };
   upd();
 }
 
