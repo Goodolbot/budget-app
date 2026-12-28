@@ -317,13 +317,17 @@ function showSync() { const e = $('#sy'); if (e) { e.textContent = syncText(); e
 function setup(msg) {
   $('#nav').hidden = true;
   $('#app').innerHTML = `<h1 class="su">Budget</h1><div class="card su"><p>Token e chiave restano solo su questo dispositivo.</p>
-<label class="mut" for="tok">Token GitHub</label><input id="tok" type="password" autocomplete="off" placeholder="${load('token', null) ? 'già salvato' : 'github_pat_...'}">
-<label class="mut" for="key" style="display:block;margin-top:12px">Chiave dei dati</label><input id="key" type="password" autocomplete="off" placeholder="${load('key', null) ? 'già salvata' : 'se ne hai già una'}">
-<label class="mut" for="stk" style="display:block;margin-top:12px">Token di sincronizzazione (facoltativo)</label><input id="stk" type="password" autocomplete="off" placeholder="${load('stok', null) ? 'già salvato' : 'quello di budget-sync'}">
+<label class="mut" for="tok">Token GitHub</label><input id="tok" class="sec" type="text" name="budget-tok" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore placeholder="${load('token', null) ? 'già salvato' : 'github_pat_...'}">
+<label class="mut" for="key" style="display:block;margin-top:12px">Chiave dei dati</label><input id="key" class="sec" type="text" name="budget-key" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore placeholder="${load('key', null) ? 'già salvata' : 'se ne hai già una'}">
+<label class="mut" for="stk" style="display:block;margin-top:12px">Token di sincronizzazione (facoltativo)</label><input id="stk" class="sec" type="text" name="budget-stk" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore placeholder="${load('stok', null) ? 'già salvato' : 'quello di budget-sync'}">
 <p id="err" class="bad" aria-live="polite">${esc(msg || '')}</p><div class="btns"><button class="btn pri" id="go">Entra</button></div></div>`;
   $('#go').onclick = () => {
     const t = $('#tok').value.trim(), k = $('#key').value.trim();
-    if (!t && !load('token', null)) { $('#err').textContent = 'Manca il token.'; return; }
+    const say = x => { $('#err').textContent = x; }, isTok = x => /^(github_pat_|ghp_)\w{20,}$/.test(x);
+    // Un valore del tipo sbagliato non deve mai sostituire quello buono gia' salvato
+    if (t && !isTok(t)) return say('Quello nel primo campo non è un token GitHub: deve iniziare con github_pat_. Svuota il campo se il token è già salvato.');
+    if ($('#stk').value.trim() && !isTok($('#stk').value.trim())) return say('Il token di sincronizzazione deve iniziare con github_pat_.');
+    if (!t && !load('token', null)) return say('Manca il token.');
     if (k && !validKey(k)) { $('#err').textContent = 'La chiave non è completa: copiala di nuovo.'; return; }
     const q = $('#stk').value.trim(); if (q) { save('stok', q); syncErr = ''; syncAt = null; }
     if (t) save('token', t);
