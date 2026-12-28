@@ -6,7 +6,7 @@ const $ = s => document.querySelector(s);
 // Sul telefono resta com'era. Sul PC tutto (token, chiave, dati, modifiche) sta in un solo blocco
 // cifrato con la password: AES-GCM, chiave derivata con PBKDF2. La password non viene mai salvata.
 const isPC = matchMedia('(pointer:fine)').matches, ITER = 600000, IDLE = 5 * 60e3;
-let mem = null, vkey = null, vmeta = null, dirty = false, writing = null, epoch = 0, lastUse = 0;
+let locking = false, mem = null, vkey = null, vmeta = null, dirty = false, writing = null, epoch = 0, lastUse = 0;
 const hasVault = () => localStorage.getItem('budget.vault') !== null;
 const load = (k, d) => { try { const v = mem ? mem[k] : hasVault() ? null : JSON.parse(localStorage.getItem('budget.' + k)); return v == null ? d : v; } catch { return d; } };
 const save = (k, v) => { if (mem) { mem[k] = v; persist(); } else if (!hasVault()) localStorage.setItem('budget.' + k, JSON.stringify(v)); };
@@ -48,13 +48,14 @@ async function openVault(pass) {
   return { content, key, meta: { v: v.v, iter: v.iter, salt: v.salt } };
 }
 async function lock(msg) {
-  if (!mem) return;
+  if (!mem || locking) return;
+  if (syncTimer || syncing) { locking = true; $('#nav').hidden = true; $('#app').innerHTML = '<p class="mut" style="text-align:center;margin-top:20vh">Salvo le ultime modifiche...</p>'; await Promise.race([syncTimer ? syncNow() : syncing, pause(4000)]); locking = false; if (!mem) return; }
   epoch++; if (dirty || writing) await persist();
   mem = vkey = vmeta = null; hydrate(); lockScreen('open', msg);
 }
 function hydrate() {
   data = load('data', null); edits = load('edits', {}); adj = load('adj', {}); yearly = load('yearly', null); missions = load('missions', {});
-  view = 'mese'; sel = -1; month = null; note = ''; query = ''; ask = { amount: '', id: null }; waiting = false;
+  view = 'mese'; sel = -1; month = null; note = ''; query = ''; clearTimeout(syncTimer); syncTimer = null; syncAt = null; syncErr = ''; loadEntries(); ask = { amount: '', id: null }; waiting = false;
 }
 function plainStore() {
   const out = {};
@@ -89,7 +90,7 @@ function lockScreen(mode = hasVault() ? 'open' : 'new', msg = '') {
     lastUse = Date.now(); hydrate(); start();
   };
 }
-function start() { if (data) draw(); refresh(); }
+function start() { loadEntries(); if (data) draw(); refresh(); }
 function boot() {
   if (hasVault() || isPC) lockScreen(); else start();
   ['pointerdown', 'pointermove', 'keydown', 'wheel'].forEach(t => addEventListener(t, () => { if (mem && Date.now() - lastUse < IDLE) lastUse = Date.now(); }, { passive: true }));
@@ -147,7 +148,7 @@ async function refresh() {
     else note = 'Sei offline: vedi gli ultimi dati salvati.';
     if (!data) return setup(note);
   }
-  draw();
+  draw(); syncNow();
 }
 
 // ---------- Calcoli ----------
@@ -167,11 +168,12 @@ function parseYearly(text) {
   });
 }
 // Quota mensile arrotondata ai 5 euro superiori
-const annualOf = () => yearly && yearly.length ? Math.ceil(sum(yearly, x => x.amount) / 60) * 5 : data.config.annual;
-const budgetOf = s => edits[s.id] ?? s.budget;
-function plan() {
-  const c = data.config, pie = sum(c.slices, budgetOf), holiday = edits.holiday ?? c.holiday, income = edits.income ?? c.income;
-  return { pie, holiday, income, rest: income - c.fixed - annualOf() - c.invest - holiday - pie };
+const annualOf = m => { const p = savedPlan(m); return p ? p.annual : annualNow(); };
+const annualNow = () => yearly && yearly.length ? Math.ceil(sum(yearly, x => x.amount) / 60) * 5 : data.config.annual;
+const budgetOf = (s, m) => { const p = savedPlan(m); return p && s.id in p.b ? p.b[s.id] : edits[s.id] ?? s.budget; };
+function plan(m) {
+  const c = data.config, p = savedPlan(m), pie = sum(c.slices, s => budgetOf(s, m)), holiday = p ? p.holiday : edits.holiday ?? c.holiday, income = p ? p.income : edits.income ?? c.income;
+  return { pie, holiday, income, rest: income - c.fixed - annualOf(m) - c.invest - holiday - pie };
 }
 function months() {
   const list = data.history.months.map(m => m.month).filter(m => m >= data.config.firstMonth), t = today().slice(0, 7);
@@ -185,7 +187,7 @@ function spentIn(m) {
 // Quanto si puo' mettere via: entrate meno tutto il resto. Nel mese in corso i budget
 // non ancora spesi restano riservati; nei mesi chiusi conta la spesa vera.
 function putAside(m) {
-  const c = data.config, P = plan(), spent = spentIn(m), open = m >= today().slice(0, 7), before = m < c.start;
+  const c = data.config, P = plan(m), spent = spentIn(m), open = m >= today().slice(0, 7), before = m < c.start;
   const h = data.history.months.find(x => x.month === m);
   const got = sum((h ? h.income : []).filter(x => x.name !== 'Starting Balances'), x => x.amount);
   const income = open ? Math.max(P.income, got) : got;
@@ -195,8 +197,8 @@ function putAside(m) {
   const parts = [
     [got > P.income || !open ? 'Entrate arrivate' : 'Entrate previste', income],
     ['Spese fisse', -(open ? Math.max(c.fixed, fix) : fix)],
-    ['Torta', -sum(c.slices, s => { const v = total(spent, s.cats); return open ? Math.max(budgetOf(s), v) : v; })],
-    ['Vacanze', -jar(P.holiday, c.holidayCats)], ['Spese annuali', -jar(annualOf(), c.annualCats)],
+    ['Torta', -sum(c.slices, s => { const v = total(spent, s.cats); return open ? Math.max(budgetOf(s, m), v) : v; })],
+    ['Vacanze', -jar(P.holiday, c.holidayCats)], ['Spese annuali', -jar(annualOf(m), c.annualCats)],
     [c.investLabel || 'Investimenti', -(open ? Math.max(c.invest, inv) : inv)],
   ];
   // Categorie di rimborso: quello che rientra si somma, quello anticipato si toglie
@@ -212,8 +214,103 @@ const total = (spent, cats) => sum(cats, c => spent[c] || 0);
 function streak() {
   const t = today().slice(0, 7), closed = months().filter(m => m >= data.config.start && m < t).reverse();
   let n = 0;
-  for (const m of closed) { const s = spentIn(m); if (sum(data.config.slices, x => Math.max(0, total(s, x.cats))) > plan().pie) break; n++; }
+  for (const m of closed) { const s = spentIn(m); if (sum(data.config.slices, x => Math.max(0, total(s, x.cats))) > plan(m).pie) break; n++; }
   return n;
+}
+
+// ---------- Sincronizzazione ----------
+// Ogni modifica fatta a mano e' una voce con la sua ora: tra due dispositivi vince la piu' recente, voce per voce.
+// Il file sta nel repo privato budget-sync, cifrato con la chiave dei dati.
+const SYNC = 'https://api.github.com/repos/Goodolbot/budget-sync/contents/stato.enc.json', AAD = new TextEncoder().encode('budget-sync-1');
+let ent = null, syncing = null, again = false, syncTimer = null, syncAt = null, syncErr = '', lastTouch = 0;
+const canon = v => v && typeof v === 'object' ? Array.isArray(v) ? '[' + v.map(canon).join() + ']' : '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + canon(v[k])).join() + '}' : JSON.stringify(v ?? null);
+const pause = ms => new Promise(r => setTimeout(r, ms));
+// La prima volta le modifiche gia' presenti non hanno un'ora: quelle del telefono vincono su quelle del PC
+function loadEntries() {
+  ent = load('ent', null);
+  if (ent) return;
+  ent = {};
+  const t = isPC ? 1 : 2, put = (p, o) => Object.entries(o || {}).forEach(([k, v]) => { ent[p + k] = { v, t }; });
+  put('edits.', edits); put('adj.', adj); put('missions.', missions); if (yearly) ent.yearly = { v: yearly, t };
+  save('ent', ent);
+}
+function touch(k, v, t) {
+  ent[k] = { v: v === undefined ? null : JSON.parse(JSON.stringify(v)), t: t ?? Math.max(Date.now(), (ent[k] ? ent[k].t : 0) + 1) };
+  save('ent', ent); lastTouch = Date.now();
+  if (load('stok', null)) { clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, 2500); }
+}
+function merge(a, b) {
+  const out = { ...a };
+  for (const [k, y] of Object.entries(b)) { const x = out[k]; if (!x || y.t > x.t || (y.t === x.t && canon(y.v) > canon(x.v))) out[k] = y; }
+  return out;
+}
+// Riporta le voci nelle variabili dell'app; dice se e' cambiato qualcosa
+function applyEntries() {
+  const old = canon([edits, adj, missions, yearly]), pick = p => Object.fromEntries(Object.entries(ent).filter(([k, x]) => k.startsWith(p) && x.v !== null).map(([k, x]) => [k.slice(p.length), x.v]));
+  edits = pick('edits.'); adj = pick('adj.'); missions = pick('missions.'); yearly = ent.yearly ? ent.yearly.v : null;
+  save('edits', edits); save('adj', adj); save('missions', missions); save('yearly', yearly);
+  return old !== canon([edits, adj, missions, yearly]);
+}
+// Budget del mese in corso, salvato solo dopo aver letto le modifiche dell'altro dispositivo.
+// I mesi chiusi non si toccano piu': "mese centrato" resta vero anche se poi cambi budget.
+function snapshot() {
+  const m = today().slice(0, 7), P = plan(), v = { b: Object.fromEntries(data.config.slices.map(s => [s.id, budgetOf(s)])), holiday: P.holiday, income: P.income, annual: annualOf() };
+  const k = 'plan.' + m; if (!ent[k] || canon(ent[k].v) !== canon(v)) ent[k] = { v, t: Math.max(Date.now(), (ent[k] ? ent[k].t : 0) + 1) };
+}
+function savedPlan(m) {
+  if (!m || !ent || m >= today().slice(0, 7)) return null;
+  const all = Object.keys(ent).filter(x => x.startsWith('plan.')).sort(), k = all.filter(x => x.slice(5) <= m).pop() || all[0]; // mese mai aperto: vale l'ultimo salvato prima, o il primo di tutti
+  return k ? ent[k].v : null;
+}
+const syncFail = (code, text) => Object.assign(new Error(text), { code });
+async function syncOnce(turn) {
+  const tok = load('stok', null), raw = load('key', null), H = { Authorization: 'Bearer ' + tok, Accept: 'application/vnd.github+json' };
+  const key = await crypto.subtle.importKey('raw', unb64(raw), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const check = r => {
+    if (r.status === 401) throw syncFail(401, 'Il token di sincronizzazione è scaduto o sbagliato.');
+    if (r.status === 403 || r.status === 404) throw syncFail(403, 'Il token di sincronizzazione non può scrivere in budget-sync: controlla repo e permessi.');
+    if (!r.ok) throw syncFail(r.status, 'GitHub non risponde bene: riprovo più tardi.');
+  };
+  for (let i = 0; i < 5; i++) {
+    const r = await fetch(SYNC, { cache: 'no-store', headers: H });
+    let remote = null, sha;
+    if (r.status !== 404) {
+      check(r); const f = await r.json(); sha = f.sha;
+      try {
+        const box = JSON.parse(new TextDecoder().decode(unb64(f.content.replace(/\s/g, ''))));
+        remote = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(box.iv), additionalData: AAD }, key, unb64(box.data))));
+      } catch { throw syncFail('key', 'Le modifiche salvate usano un\'altra chiave: controlla la chiave dei dati.'); }
+    }
+    if (turn !== epoch) return;
+    ent = merge(ent, remote || {});
+    const changed = applyEntries(); snapshot(); save('ent', ent);
+    const el = document.activeElement, busy = el && (el.matches('textarea,select,input:not([type=range])') || (el.type === 'range' && Date.now() - lastTouch < 1500));
+    if (changed && !busy && !locking) draw();
+    if (remote && canon(remote) === canon(ent)) return;
+    const iv = crypto.getRandomValues(new Uint8Array(12)), body = JSON.stringify(ent);
+    const data_ = b64(new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: AAD }, key, new TextEncoder().encode(body))));
+    const w = await fetch(SYNC, { method: 'PUT', headers: { ...H, 'Content-Type': 'application/json' }, body: JSON.stringify({ message: 'sync', content: btoa(JSON.stringify({ v: 1, iv: b64(iv), data: data_ })), ...(sha ? { sha } : {}) }) });
+    if (w.status !== 409 && w.status !== 422) { check(w); return; }
+    await pause(400 * (i + 1)); // l'altro dispositivo ha scritto nel frattempo: rileggo e riunisco
+  }
+  throw syncFail('busy', 'Non riesco a salvare le modifiche: riprovo più tardi.');
+}
+function syncNow() {
+  clearTimeout(syncTimer); syncTimer = null;
+  if (!data || !ent || !load('stok', null) || !load('key', null)) return Promise.resolve();
+  if (syncing) { again = true; return syncing; }
+  const turn = epoch;
+  return syncing = (async () => {
+    try { do { again = false; await syncOnce(turn); } while (again && turn === epoch); if (turn === epoch) { syncAt = new Date(); syncErr = ''; } }
+    catch (e) { if (turn === epoch) syncErr = e.code ? e.message : 'Sei offline: le modifiche partono appena torni in rete.'; }
+    finally { syncing = null; if (turn === epoch) showSync(); else if (again) syncNow(); }
+  })();
+}
+const syncText = () => !load('stok', null) ? 'Sincronizzazione non attiva: aggiungi il token in "Token e chiave".' : syncErr || (syncAt ? `Sincronizzato alle ${syncAt.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })}` : 'Sincronizzo...');
+function showSync() { const e = $('#sy'); if (e) { e.textContent = syncText(); e.className = syncErr ? 'warn' : 'mut'; }
+  const old = $('#sa'), bad = view !== 'budget' && !$('#nav').hidden && /token|chiave/.test(syncErr);
+  if (old) old.remove();
+  if (bad) $('#app').insertAdjacentHTML('afterbegin', `<p class="warn" id="sa">${esc(syncErr)}</p>`);
 }
 
 // ---------- Schermate ----------
@@ -222,11 +319,13 @@ function setup(msg) {
   $('#app').innerHTML = `<h1 class="su">Budget</h1><div class="card su"><p>Token e chiave restano solo su questo dispositivo.</p>
 <label class="mut" for="tok">Token GitHub</label><input id="tok" type="password" autocomplete="off" placeholder="${load('token', null) ? 'già salvato' : 'github_pat_...'}">
 <label class="mut" for="key" style="display:block;margin-top:12px">Chiave dei dati</label><input id="key" type="password" autocomplete="off" placeholder="${load('key', null) ? 'già salvata' : 'se ne hai già una'}">
+<label class="mut" for="stk" style="display:block;margin-top:12px">Token di sincronizzazione (facoltativo)</label><input id="stk" type="password" autocomplete="off" placeholder="${load('stok', null) ? 'già salvato' : 'quello di budget-sync'}">
 <p id="err" class="bad" aria-live="polite">${esc(msg || '')}</p><div class="btns"><button class="btn pri" id="go">Entra</button></div></div>`;
   $('#go').onclick = () => {
     const t = $('#tok').value.trim(), k = $('#key').value.trim();
     if (!t && !load('token', null)) { $('#err').textContent = 'Manca il token.'; return; }
     if (k && !validKey(k)) { $('#err').textContent = 'La chiave non è completa: copiala di nuovo.'; return; }
+    const q = $('#stk').value.trim(); if (q) { save('stok', q); syncErr = ''; syncAt = null; }
     if (t) save('token', t);
     if (k) save('key', k);
     $('#err').textContent = 'Carico...'; refresh();
@@ -251,6 +350,7 @@ function draw() {
   ({ mese: drawMonth, jars: drawJars, budget: drawBudget })[view]();
   $('#app').insertAdjacentHTML('afterbegin', keyCard()); bindKeyCard();
   if (note) $('#app').insertAdjacentHTML('afterbegin', `<p class="warn">${esc(note)}</p>`);
+  showSync();
 }
 
 const TAU = 2 * Math.PI, C0 = 165, R0 = 70, R = 150;
@@ -284,7 +384,7 @@ function mission(m) {
   const prev = missions[past[past.length - 1]], won = prev && data.config.slices.some(s => s.id === prev.id && total(spentIn(past[past.length - 1]), s.cats) <= prev.target + 1);
   const best = data.config.slices.filter(s => budgetOf(s) > 0 && !(won && s.id === prev.id)).map(s => ({ s, x: mid(past.map(p => Math.max(0, total(spentIn(p), s.cats)))) / budgetOf(s) })).sort((a, b) => b.x - a.x)[0];
   if (!best) return null;
-  missions[m] = { id: best.s.id, target: budgetOf(best.s) }; save('missions', missions);
+  missions[m] = { id: best.s.id, target: budgetOf(best.s) }; save('missions', missions); touch('missions.' + m, missions[m], 1);
   return missions[m];
 }
 const badges = () => Object.entries(missions).filter(([m, x]) => { const s = data.config.slices.find(y => y.id === x.id); return s && m < today().slice(0, 7) && data.history.months.some(h => h.month === m) && total(spentIn(m), s.cats) <= x.target + 1; }).length;
@@ -362,9 +462,9 @@ let showMoves = true, showOut = false;
 function drawMonth() {
   const c = data.config, all = months(); if (!all.includes(month)) month = all[all.length - 1];
   const i = all.indexOf(month), now = month === today().slice(0, 7), n = daysIn(month), d = now ? +today().slice(8) : n, p = d / n;
-  const spent = spentIn(month), P = plan();
+  const spent = spentIn(month), P = plan(month);
   const S = c.slices.map(s => {
-    const b = budgetOf(s), v = Math.max(0, total(spent, s.cats)), raw = b ? v / b : v ? 2 : 0;
+    const b = budgetOf(s, month), v = Math.max(0, total(spent, s.cats)), raw = b ? v / b : v ? 2 : 0;
     const q = raw > 1 && v < b + 1 ? 1 : raw; // sotto l'euro non e' uno sforamento
     return { ...s, b, v, q, st: q > 1 ? 'over' : now && q > p * 1.08 ? 'fast' : 'ok' };
   });
@@ -430,9 +530,10 @@ function pots() {
   const used = cats => sum(from, x => total(spentIn(x), cats));
   // La quota della tredicesima entra quando arriva lo stipendio di dicembre
   const bonus = Math.max(0, Math.floor((last - idx(c.start)) / 12)) * c.holidayBonus;
+  const quota = f => sum(Array.from({ length: n }, (_, i) => { const x = idx(c.start) + i - 1; return `${Math.floor(x / 12)}-${String(x % 12 + 1).padStart(2, '0')}`; }), f); // ogni mese con la quota che aveva
   const want = {
-    holiday: Math.max(0, (base.holiday || 0) + n * P.holiday + bonus - used(c.holidayCats) + (adj.holiday || 0)),
-    annual: Math.max(0, (base.annual || 0) + n * annualOf() - used(c.annualCats) + (adj.annual || 0)),
+    holiday: Math.max(0, (base.holiday || 0) + quota(k => plan(k).holiday) + bonus - used(c.holidayCats) + (adj.holiday || 0)),
+    annual: Math.max(0, (base.annual || 0) + quota(annualOf) - used(c.annualCats) + (adj.annual || 0)),
   };
   const emergency = (base.emergency || 0) + sum(data.history.months, x => total(spentIn(x.month), c.depositCats || [])) + (adj.emergency || 0);
   const month = c.fixed + P.pie + c.invest;
@@ -471,7 +572,7 @@ ${card('holiday', 'Vacanze', X.real.holiday, P.holiday * 12 + c.holidayBonus, JA
 ${card('annual', 'Spese annuali', X.real.annual, yearly && yearly.length ? sum(yearly, x => x.amount) : c.annual * 12, JAR.annual, short('annual') + `<div class="mut">+${eur(annualOf())} a ogni stipendio, meno quello che paghi</div>${yearlyList()}`)}`;
   $('#yed').onclick = () => {
     $('#yf').innerHTML = `<label class="mut" for="yt">Una spesa per riga: nome, importo, mese</label><textarea id="yt" rows="8" placeholder="Bollo 200 maggio">${esc((yearly || []).map(x => `${x.name} ${String(x.amount).replace('.', ',')}${x.month ? ' ' + MONTHS[x.month - 1] : ''}`).join('\n'))}</textarea><p class="bad" id="ye" aria-live="polite" style="margin:4px 0"></p><button class="btn pri" id="ys">Salva elenco</button>`;
-    $('#ys').onclick = () => { try { yearly = parseYearly($('#yt').value); save('yearly', yearly); draw(); } catch (e) { $('#ye').textContent = `Non capisco questa riga: ${e.message}`; } };
+    $('#ys').onclick = () => { try { yearly = parseYearly($('#yt').value); save('yearly', yearly); touch('yearly', yearly); draw(); } catch (e) { $('#ye').textContent = `Non capisco questa riga: ${e.message}`; } };
   };
   $('#app').querySelectorAll('[data-set]').forEach(b => b.onclick = () => {
     const k = b.dataset.set, f = $('#f-' + k), cur = k === 'emergency' ? X.emergency : X.want[k];
@@ -479,7 +580,7 @@ ${card('annual', 'Spese annuali', X.real.annual, yearly && yearly.length ? sum(y
     f.querySelector('button').onclick = () => {
       const v = num(f.querySelector('input').value);
       if (!Number.isFinite(v) || v < 0) { f.querySelector('p').textContent = 'Scrivi una cifra, per esempio 1500.'; return; }
-      adj[k] = (adj[k] || 0) + v - cur; save('adj', adj); draw();
+      adj[k] = (adj[k] || 0) + v - cur; save('adj', adj); touch('adj.' + k, adj[k]); draw();
     };
   });
 }
@@ -492,13 +593,13 @@ function drawBudget() {
 <div class="card">${c.slices.map(s => slider(s.id, s.name, budgetOf(s), Math.max(500, s.typical * 2), `di solito spendi ${eur(s.typical)}`, colorOf(s))).join('')}</div>
 <div class="card">${slider('holiday', 'Vacanze', P.holiday, 800, `più ${eur(c.holidayBonus)} dalla tredicesima`, JAR.holiday)}${slider('income', 'Entrate del mese', P.income, 6000, 'senza tredicesima ed extra', '', 50)}
 <div class="row"><span class="n">Spese fisse</span><span class="mut">${eur(c.fixed)}</span></div><div class="row"><span class="n">Spese annuali</span><span class="mut">${eur(annualOf())}</span></div><div class="row"><span class="n">${esc(c.investLabel || 'Investimenti')}</span><span class="mut">${eur(c.invest)}</span></div></div>
-<div class="btns"><button class="btn" id="reset">Torna al piano iniziale</button><button class="btn" id="token">Token e chiave</button></div>${load('key', null) ? '<div class="btns"><button class="btn" id="kcp">Copia la chiave dei dati</button></div><p class="mut" id="kcm" aria-live="polite"></p>' : ''}`;
+<div class="btns"><button class="btn" id="reset">Torna al piano iniziale</button><button class="btn" id="token">Token e chiave</button></div><p class="${syncErr ? 'warn' : 'mut'}" id="sy" aria-live="polite">${esc(syncText())}</p>${load('key', null) ? '<div class="btns"><button class="btn" id="kcp">Copia la chiave dei dati</button></div><p class="mut" id="kcm" aria-live="polite"></p>' : ''}`;
   const upd = () => {
     const q = plan(); $('#rest').textContent = eur(q.rest); $('#rest').className = 'hero ' + (q.rest < 0 ? 'bad' : '');
     $('#tot').textContent = q.rest < 0 ? 'Così spendi più di quanto entra' : `Con ${data.config.investLabel || 'gli investimenti'} risparmi ${eur(q.rest + c.invest)}, il ${Math.round((q.rest + c.invest) / q.income * 100)}%`;
   };
-  $('#app').querySelectorAll('input').forEach(r => r.oninput = () => { edits[r.dataset.id] = +r.value; r.style.setProperty('--p', r.value / r.max * 100 + '%'); $('#o-' + r.dataset.id).textContent = eur(+r.value); save('edits', edits); upd(); });
-  $('#reset').onclick = () => { edits = {}; save('edits', edits); draw(); };
+  $('#app').querySelectorAll('input').forEach(r => r.oninput = () => { edits[r.dataset.id] = +r.value; r.style.setProperty('--p', r.value / r.max * 100 + '%'); $('#o-' + r.dataset.id).textContent = eur(+r.value); save('edits', edits); touch('edits.' + r.dataset.id, +r.value); upd(); });
+  $('#reset').onclick = () => { Object.keys(edits).forEach(k => touch('edits.' + k, null)); edits = {}; save('edits', edits); draw(); };
   $('#token').onclick = () => setup();
   if ($('#kcp')) $('#kcp').onclick = async () => {
     try { await navigator.clipboard.writeText(load('key', '')); $('#kcm').textContent = 'Copiata. Salvala nell\'app Password e non mandarla in chat.'; }
@@ -514,7 +615,7 @@ const wideMq = matchMedia('(min-width:1000px)');
 const drawPhone = draw;
 let query = '';
 draw = function () {
-  if (isPC && !mem) return;                                // bloccata: non si disegna niente
+  if (locking || (isPC && !mem)) return;                   // bloccata: non si disegna niente
   if (wideMq.matches) drawWide(); else drawPhone();
   if (!mem) return;
   $('#nav').insertAdjacentHTML('afterbegin', '<button id="lock">Blocca</button>');
@@ -595,5 +696,5 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !done) { done = true; location.reload(); } });
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); })).catch(() => {});
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && load('token', null) && data && view === 'mese') refresh(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { if (syncTimer) syncNow(); } else if (load('token', null) && data) { if (view === 'mese') refresh(); else syncNow(); } });
 boot();
