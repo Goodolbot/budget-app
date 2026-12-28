@@ -1,9 +1,103 @@
 'use strict';
-// Solo codice: dati e piano arrivano dal repo privato, il token resta sul telefono.
+// Solo codice: dati e piano arrivano dal repo privato, il token resta sul dispositivo (sul PC cifrato con password).
 const API = 'https://api.github.com/repos/Goodolbot/actual-widget/contents/';
 const $ = s => document.querySelector(s);
-const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem('budget.' + k)); return v == null ? d : v; } catch { return d; } };
-const save = (k, v) => localStorage.setItem('budget.' + k, JSON.stringify(v));
+// ---------- Memoria del dispositivo ----------
+// Sul telefono resta com'era. Sul PC tutto (token, chiave, dati, modifiche) sta in un solo blocco
+// cifrato con la password: AES-GCM, chiave derivata con PBKDF2. La password non viene mai salvata.
+const isPC = matchMedia('(pointer:fine)').matches, ITER = 600000, IDLE = 5 * 60e3;
+let mem = null, vkey = null, vmeta = null, dirty = false, writing = null, epoch = 0, lastUse = 0;
+const hasVault = () => localStorage.getItem('budget.vault') !== null;
+const load = (k, d) => { try { const v = mem ? mem[k] : hasVault() ? null : JSON.parse(localStorage.getItem('budget.' + k)); return v == null ? d : v; } catch { return d; } };
+const save = (k, v) => { if (mem) { mem[k] = v; persist(); } else if (!hasVault()) localStorage.setItem('budget.' + k, JSON.stringify(v)); };
+const b64 = u => { let s = ''; for (const x of u) s += String.fromCharCode(x); return btoa(s); };
+const unb64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+async function derive(pass, salt, iter) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass.normalize('NFKC')), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function seal(key, meta, obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return JSON.stringify({ ...meta, iv: b64(iv), box: b64(new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(obj))))) });
+}
+async function unseal(key, text) {
+  const v = JSON.parse(text);
+  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(v.iv) }, key, unb64(v.box))));
+}
+// Una scrittura alla volta: se arrivano altre modifiche si riscrive l'ultima versione
+function persist() {
+  dirty = true;
+  return writing ||= (async () => {
+    try { while (dirty && mem) { dirty = false; localStorage.setItem('budget.vault', await seal(vkey, vmeta, mem)); } }
+    catch { note = 'Non riesco a salvare su questo PC: le ultime modifiche potrebbero andare perse.'; }
+    finally { writing = null; }
+  })();
+}
+// Cifra tutto con una password nuova e cancella le copie in chiaro solo dopo aver riletto il blocco
+async function newVault(pass, content) {
+  const salt = crypto.getRandomValues(new Uint8Array(16)), meta = { v: 1, iter: ITER, salt: b64(salt) }, key = await derive(pass, salt, ITER);
+  const text = await seal(key, meta, content); await unseal(key, text);
+  if (writing) await writing;
+  localStorage.setItem('budget.vault', text);
+  if (await unseal(key, localStorage.getItem('budget.vault')).then(() => true)) Object.keys(localStorage).filter(k => k.startsWith('budget.') && k !== 'budget.vault').forEach(k => localStorage.removeItem(k));
+  mem = content; vkey = key; vmeta = meta;
+}
+async function openVault(pass) {
+  const text = localStorage.getItem('budget.vault'), v = JSON.parse(text), key = await derive(pass, unb64(v.salt), v.iter);
+  const content = await unseal(key, text); // password sbagliata: qui si ferma
+  return { content, key, meta: { v: v.v, iter: v.iter, salt: v.salt } };
+}
+async function lock(msg) {
+  if (!mem) return;
+  epoch++; if (dirty || writing) await persist();
+  mem = vkey = vmeta = null; hydrate(); lockScreen('open', msg);
+}
+function hydrate() {
+  data = load('data', null); edits = load('edits', {}); adj = load('adj', {}); yearly = load('yearly', null); missions = load('missions', {});
+  view = 'mese'; sel = -1; month = null; note = ''; query = ''; ask = { amount: '', id: null }; waiting = false;
+}
+function plainStore() {
+  const out = {};
+  for (const k of Object.keys(localStorage)) if (k.startsWith('budget.') && k !== 'budget.vault') try { out[k.slice(7)] = JSON.parse(localStorage.getItem(k)); } catch { /* voce rovinata: si salta */ }
+  return out;
+}
+function lockScreen(mode = hasVault() ? 'open' : 'new', msg = '') {
+  const T = { open: ['Budget', msg, 'Sblocca'], new: ['Proteggi i dati su questo PC', 'Scegli una password. La chiederò a ogni apertura e dopo 5 minuti che non usi l\'app.', 'Attiva'], change: ['Cambia password', '', 'Cambia'], forgot: ['Ricominciare da capo?', 'Senza password questi dati non si possono recuperare. Li cancello da questo PC e reinserisci token e chiave. Actual e il telefono non cambiano.', 'Cancella da questo PC'] }[mode];
+  const f = (id, t) => `<label class="mut" for="${id}">${t}</label><input id="${id}" type="password" autocomplete="off" spellcheck="false">`;
+  $('#nav').hidden = true;
+  $('#app').innerHTML = `<form class="lock"><h1>${T[0]}</h1><p class="mut">${esc(T[1])}</p>${mode === 'open' ? f('p0', 'Password') : mode === 'change' ? f('p0', 'Password attuale') : ''}${mode === 'new' || mode === 'change' ? f('p1', 'Password nuova, almeno 8 caratteri') + f('p2', 'Ripeti la password') + '<p class="mut">Quattro parole a caso vanno benissimo. Non farla salvare al browser: tienila nell\'app Password.</p>' : ''}<p id="perr" class="bad" aria-live="polite"></p><button class="btn pri" id="pgo">${T[2]}</button>${mode === 'open' ? '<button type="button" class="link" id="palt">Ho dimenticato la password</button>' : mode === 'new' ? '' : '<button type="button" class="link" id="palt">Annulla</button>'}</form>`;
+  const F = $('.lock'), say = t => { $('#perr').textContent = t; }, val = id => $('#' + id).value;
+  if (F.querySelector('input')) F.querySelector('input').focus();
+  if ($('#palt')) $('#palt').onclick = () => mode === 'open' ? lockScreen('forgot') : mode === 'forgot' ? lockScreen('open') : draw();
+  F.onsubmit = async e => {
+    e.preventDefault();
+    if ($('#pgo').disabled) return;
+    if (mode === 'forgot') { localStorage.removeItem('budget.vault'); return lockScreen('new'); }
+    if (mode !== 'open') {
+      if (val('p1').length < 8) return say('È troppo corta: servono almeno 8 caratteri.');
+      if (val('p1') !== val('p2')) return say('Le due password non coincidono.');
+    }
+    $('#pgo').disabled = true; say('');
+    try {
+      if (mode === 'new') await newVault(val('p1'), plainStore());
+      else {
+        let o; try { o = await openVault(val('p0')); } catch { $('#pgo').disabled = false; say('Password sbagliata.'); $('#p0').select(); return; }
+        if (mode === 'open') { mem = o.content; vkey = o.key; vmeta = o.meta; }
+        else { await newVault(val('p1'), mem); draw(); return; }
+      }
+    } catch { $('#pgo').disabled = false; return say('Non riesco a salvare su questo PC. Controlla che il browser non sia in modalità privata.'); }
+    lastUse = Date.now(); hydrate(); start();
+  };
+}
+function start() { if (data) draw(); refresh(); }
+function boot() {
+  if (hasVault() || isPC) lockScreen(); else start();
+  ['pointerdown', 'pointermove', 'keydown', 'wheel'].forEach(t => addEventListener(t, () => { if (mem && Date.now() - lastUse < IDLE) lastUse = Date.now(); }, { passive: true }));
+  const check = () => { if (mem && Date.now() - lastUse >= IDLE) lock('Bloccata dopo 5 minuti senza usarla.'); };
+  setInterval(check, 5000); document.addEventListener('visibilitychange', check);
+  // Un'altra scheda ha riscritto i dati: questa si blocca, cosi' non li sovrascrive con una copia vecchia
+  addEventListener('storage', e => { if (e.key === 'budget.vault' && mem) { epoch++; dirty = false; mem = vkey = vmeta = null; hydrate(); lockScreen(undefined, 'Hai aperto Budget in un\'altra scheda.'); } });
+}
 const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 const eur = n => (n < -0.5 ? '−' : '') + Math.abs(Math.round(n)).toLocaleString('it-IT', { useGrouping: 'always' }) + ' €';
 const sum = (a, f) => a.reduce((s, x) => s + f(x), 0);
@@ -26,6 +120,8 @@ async function open_(box, key) {
 }
 let waiting = false; // true finche' GitHub non ha ancora creato il file cifrato
 async function refresh() {
+  if (isPC && !mem) return;
+  const turn = epoch; // se nel frattempo l'app si blocca, la risposta si butta
   const token = load('token', null);
   if (!token) return setup();
   try {
@@ -34,14 +130,17 @@ async function refresh() {
     if (box) {
       const key = load('key', null);
       if (!key) return setup('Manca la chiave dei dati.');
-      data = await open_(box, key); waiting = false;
+      const fresh = await open_(box, key); if (turn !== epoch) return;
+      data = fresh; waiting = false;
     } else {
       // Passaggio alla versione cifrata: fino al primo giro valgono ancora i vecchi file
       const [config, history] = await Promise.all([getFile('data/app-config.json', token), getFile('data/history.json', token)]);
+      if (turn !== epoch) return;
       data = { config, history }; waiting = true;
     }
     save('data', data); note = '';
   } catch (e) {
+    if (turn !== epoch) return;
     if (e.status === 401) return setup('Token scaduto o sbagliato: inseriscine uno nuovo.');
     if (e.status === 'key') return setup('Questa chiave non apre i dati: dev\'essere uguale al secret APP_KEY.');
     if (e.status === 403 || e.status === 404) note = 'GitHub non dà accesso a ' + e.message + ': controlla i permessi del token.';
@@ -120,7 +219,7 @@ function streak() {
 // ---------- Schermate ----------
 function setup(msg) {
   $('#nav').hidden = true;
-  $('#app').innerHTML = `<h1>Budget</h1><div class="card"><p>Token e chiave restano solo su questo telefono.</p>
+  $('#app').innerHTML = `<h1>Budget</h1><div class="card"><p>Token e chiave restano solo su questo dispositivo.</p>
 <label class="mut" for="tok">Token GitHub</label><input id="tok" type="password" autocomplete="off" placeholder="${load('token', null) ? 'già salvato' : 'github_pat_...'}">
 <label class="mut" for="key" style="display:block;margin-top:12px">Chiave dei dati</label><input id="key" type="password" autocomplete="off" placeholder="${load('key', null) ? 'già salvata' : 'se ne hai già una'}">
 <p id="err" class="bad" aria-live="polite">${esc(msg || '')}</p><div class="btns"><button class="btn pri" id="go">Entra</button></div></div>`;
@@ -404,6 +503,87 @@ function drawBudget() {
   upd();
 }
 
+// ---------- PC ----------
+// Layout da PC: riusa le schermate del telefono e ne dispone le schede su tre colonne.
+// Sotto i 1000 px non fa nulla, quindi sul telefono l'app resta identica.
+const wideMq = matchMedia('(min-width:1000px)');
+const drawPhone = draw;
+let query = '';
+draw = function () {
+  if (isPC && !mem) return;                                // bloccata: non si disegna niente
+  if (wideMq.matches) drawWide(); else drawPhone();
+  if (!mem) return;
+  $('#nav').insertAdjacentHTML('afterbegin', '<button id="lock">Blocca</button>');
+  $('#lock').onclick = () => lock();
+  if ($('#token')) { $('#token').insertAdjacentHTML('afterend', '<button class="btn" id="chpw">Cambia password</button>'); $('#chpw').onclick = () => lockScreen('change'); }
+};
+function drawWide() {
+  if (view === 'jars') view = 'mese';
+  showAll = true;
+  const app = $('#app'), box = (cls, nodes) => { const x = document.createElement('div'); x.className = cls; x.append(...nodes.filter(Boolean)); return x; };
+  const oldScroll = $('.mvl') ? $('.mvl').scrollTop : 0, oldSel = draw.sel, oldMonth = draw.month;
+  const title = document.createElement('h1'); title.textContent = 'Budget';
+  drawPhone();
+  if (view === 'budget') {
+    const k = [...app.children].filter(x => x.tagName !== 'H1'), cards = k.filter(x => x.classList.contains('card'));
+    const slices = cards.find(x => x.querySelector('#r-' + CSS.escape(data.config.slices[0].id)));
+    app.replaceChildren(box('hd', [title]), box('plan', [box('', k.filter(x => x !== slices)), slices]));
+    return;
+  }
+  const M = [...app.children], pick = f => { const i = M.findIndex(f); return i < 0 ? null : M.splice(i, 1)[0]; };
+  const top = pick(x => x.matches('.top')), list = pick(x => x.querySelector('#all')), out = pick(x => x.id === 'out');
+  pick(x => x.querySelector('.lv'));                       // il fondo emergenze e' gia' nella colonna dei salvadanai
+  const one = pick(x => x.querySelector('#mv') || (x.matches('.card[aria-live]')));
+  M.filter(x => x.matches('.mut') && x.previousElementSibling && x.previousElementSibling.matches('.bar')).forEach(x => x.classList.add('fc'));
+  list.classList.add('cats'); const head = list.firstElementChild; head.remove();
+  const date = pick(x => x.tagName === 'P' && x.textContent.startsWith('Dati del'));
+  if (date) title.insertAdjacentHTML('beforeend', `<span class="mut">${esc(date.textContent)}</span>`);
+  drawJars();
+  const J = [...app.children].filter(x => x.tagName !== 'H1');
+  joinJars(J);
+  const mv = movesCard(one);
+  app.replaceChildren(box('hd', [title, top]), box('cols', [box('colL', M), box('colC', [list, mv, out]), box('colR', J)]));
+  if (oldSel === sel && oldMonth === month) $('.mvl').scrollTop = oldScroll;
+  draw.sel = sel; draw.month = month;
+}
+// Vacanze e Spese annuali diventano righe apribili dentro la divisione del conto
+const jarOpen = {};
+function joinJars(J) {
+  const conto = J.find(x => x.querySelector('.seg'));
+  if (!conto) return;                                      // senza saldo restano le schede normali
+  for (const [k, name] of [['holiday', 'Vacanze'], ['annual', 'Spese annuali']]) {
+    const i = J.findIndex(x => x.querySelector(`[data-set="${k}"]`)), card = J.splice(i, 1)[0];
+    const row = [...conto.querySelectorAll('.row')].find(r => r.querySelector('.n').textContent === name);
+    const el = document.createElement('details'), top = document.createElement('summary');
+    const goal = card.querySelector('.mut').textContent, lack = card.querySelector('.bad');
+    top.append(...row.childNodes); top.querySelector('.n').insertAdjacentHTML('beforeend', ' <span class="mut">›</span>');
+    if (lack) top.querySelector('.v').classList.add('bad');
+    card.querySelector('.big').remove(); card.firstElementChild.outerHTML = `<div class="mut">${esc(goal[0].toUpperCase() + goal.slice(1))}</div>`;
+    const body = document.createElement('div'); body.className = 'jar'; body.append(...card.childNodes);
+    el.className = 'row'; el.open = !!jarOpen[k]; el.append(top, body);
+    el.addEventListener('toggle', e => { if (e.target === el) jarOpen[k] = el.open; });
+    row.replaceWith(el);
+  }
+}
+// Tutti i movimenti del mese, oppure solo quelli della fetta scelta, con ricerca
+function movesCard(one) {
+  const el = document.createElement('div'), s = data.config.slices[sel]; el.className = 'card mv';
+  const mine = data.movements && data.movements.month === month ? data.movements.list : null;
+  const sub = one && one.querySelector(':scope>.mut'), sum1 = one && one.querySelector('div>span:last-child');
+  el.innerHTML = `<div class="mvh"><div><b>${s ? esc(s.name) : 'Movimenti'}</b> <span class="mut">${s ? sum1.textContent : ''}</span>${sub ? `<div class="mut">${esc(sub.textContent)}</div>` : ''}</div>${s ? '<button class="btn" id="mvx">Mostra tutti</button>' : ''}${mine ? `<input type="text" id="mvq" placeholder="Cerca" aria-label="Cerca nei movimenti" value="${esc(query)}">` : ''}</div><div class="mvl" tabindex="0" role="region" aria-label="Elenco movimenti"></div>`;
+  const L = el.querySelector('.mvl'), money = v => (v < 0 ? '+' : '') + Math.abs(v).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' €';
+  const fill = () => {
+    if (!mine) { L.innerHTML = '<p class="mut">I singoli movimenti ci sono solo per il mese in corso.</p>'; return; }
+    const q = query.trim().toLowerCase(), rows = mine.filter(t => (!s || s.cats.includes(t.category)) && (!q || (t.name + ' ' + t.category).toLowerCase().includes(q)));
+    L.innerHTML = rows.map(t => { const z = data.config.slices.find(x => x.cats.includes(t.category)); return `<div class="row"><span class="mut d">${+t.date.slice(8)}/${+t.date.slice(5, 7)}</span><span class="n">${esc(t.name)}</span><span class="mut c"><span class="dot" style="background:${z ? esc(colorOf(z)) : 'var(--line)'}"></span>${esc(t.category)}</span><span class="v ${t.amount < 0 ? 'ok' : ''}">${money(t.amount)}</span></div>`; }).join('') || '<p class="mut">Nessun movimento.</p>';
+  };
+  fill();
+  if (mine) el.querySelector('#mvq').oninput = e => { query = e.target.value; fill(); };
+  if (s) el.querySelector('#mvx').onclick = () => { sel = -1; draw(); };
+  return el;
+}
+wideMq.addEventListener('change', () => { if (data && !$('#nav').hidden) { showAll = false; draw(); } });
+
 if ('serviceWorker' in navigator) {
   // Quando esce una versione nuova l'app si ricarica da sola
   const had = !!navigator.serviceWorker.controller;
@@ -412,5 +592,4 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); })).catch(() => {});
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && load('token', null) && data && view === 'mese') refresh(); });
-if (data) draw();
-refresh();
+boot();
