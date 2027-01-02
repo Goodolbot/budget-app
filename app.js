@@ -463,6 +463,8 @@ function bindAfford() {
   f.ontoggle = () => { ask.open = f.open; };
 }
 let showMoves = true, showOut = false;
+// Quanto pesa ogni categoria di Actual dentro una fetta; con una sola categoria non c'e' niente da dividere
+const split = (s, spent) => s.cats.length < 2 ? [] : s.cats.map(c => [c, spent[c] || 0]).filter(x => Math.abs(x[1]) >= 0.5).sort((x, y) => y[1] - x[1]);
 function drawMonth() {
   const c = data.config, all = months(); if (!all.includes(month)) month = all[all.length - 1];
   const i = all.indexOf(month), now = month === today().slice(0, 7), n = daysIn(month), d = now ? +today().slice(8) : n, p = d / n;
@@ -502,7 +504,7 @@ function drawMonth() {
 <div style="display:flex;justify-content:space-between;margin-top:14px"><span>${eur(tot)} spesi</span><span class="mut" style="font-size:16px">${!now || tot > P.pie ? `su ${eur(P.pie)}` : `${eur(P.pie - tot)} rimasti`}</span></div>
 <div class="bar"><i style="width:${Math.min(100, P.pie ? tot / P.pie * 100 : 0)}%;background:${tot > P.pie + 1 ? 'var(--bad)' : 'var(--ink)'}"></i>${now ? `<u style="left:${(p * 100).toFixed(1)}%"></u>` : ''}</div>
 ${end !== null && d < n && tot <= P.pie + 1 ? `<div class="mut">Di questo passo chiudi a circa ${eur(end)}</div>` : ''}
-${s ? `<div class="card" aria-live="polite"><div style="display:flex;justify-content:space-between;font-weight:600;font-size:18px"><span>${esc(s.name)}</span><span>${eur(s.v)} su ${eur(s.b)}</span></div>${fc(s) !== null && d < n && s.st !== 'over' ? `<div class="mut">Di questo passo chiudi a circa ${eur(fc(s))}</div>` : ''}${moves ? `<details ${showMoves ? 'open' : ''} id="mv"><summary class="mut">Movimenti ›</summary>${listOf(s.cats)}</details>` : ''}</div>` : ''}
+${s ? `<div class="card" aria-live="polite"><div style="display:flex;justify-content:space-between;font-weight:600;font-size:18px"><span>${esc(s.name)}</span><span>${eur(s.v)} su ${eur(s.b)}</span></div>${fc(s) !== null && d < n && s.st !== 'over' ? `<div class="mut">Di questo passo chiudi a circa ${eur(fc(s))}</div>` : ''}${split(s, spent).length ? `<div id="sp" style="margin-top:8px">${split(s, spent).map(([c, v]) => fold(c, eur(v), [c])).join('')}</div>` : moves ? `<details ${showMoves ? 'open' : ''} id="mv"><summary class="mut">Movimenti ›</summary>${listOf(s.cats)}</details>` : ''}</div>` : ''}
 <div class="card" style="padding:6px 18px"><div class="row mut" style="min-height:36px"><span class="n">${now ? 'Quanto ti resta' : 'Quanto è avanzato'}</span></div>${shown.map(x => `<button class="row ${x.j === sel ? 'sel' : ''}" data-k="${x.j}" aria-pressed="${x.j === sel}"><span class="dot" style="background:${esc(colorOf(x))}"></span><span class="n">${esc(x.name)}</span><span class="${tag[x.st][0]}" style="font-size:15px">${tag[x.st][1]}</span><b class="v ${x.st === 'over' ? 'bad' : ''}">${eur(x.b - x.v)}</b></button>`).join('')}<button class="row link" id="all" style="justify-content:center">${showAll ? 'Mostra meno' : `Vedi tutte e ${S.length}`}</button></div>
 ${now ? `<details class="card" id="af" ${ask.open ? 'open' : ''}><summary>Posso permettermelo?<span>›</span></summary><label class="mut" for="aa">Quanto costa</label><input id="aa" type="text" inputmode="decimal" placeholder="120" value="${esc(ask.amount)}"><label class="mut" for="ac" style="display:block;margin-top:10px">Di che tipo è</label><select id="ac">${c.slices.map((x, j) => `<option value="${esc(x.id)}" ${(ask.id || c.slices[Math.max(0, sel)].id) === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="holiday" ${ask.id === 'holiday' ? 'selected' : ''}>Vacanze</option></select><div class="btns"><button class="btn pri" id="ag">Vediamo</button></div><div id="ar" aria-live="polite" style="margin-top:10px"></div></details>` : ''}
 ${now ? tripCard() : ''}
@@ -642,7 +644,7 @@ function drawWide() {
   const M = [...app.children], pick = f => { const i = M.findIndex(f); return i < 0 ? null : M.splice(i, 1)[0]; };
   const top = pick(x => x.matches('.top')), list = pick(x => x.querySelector('#all')), out = pick(x => x.id === 'out');
   pick(x => x.querySelector('.lv'));                       // il fondo emergenze e' gia' nella colonna dei salvadanai
-  const one = pick(x => x.querySelector('#mv') || (x.matches('.card[aria-live]')));
+  const one = pick(x => x.querySelector('#mv,#sp') || (x.matches('.card[aria-live]')));
   M.filter(x => x.matches('.mut') && x.previousElementSibling && x.previousElementSibling.matches('.bar')).forEach(x => x.classList.add('fc'));
   list.classList.add('cats'); const head = list.firstElementChild; head.remove();
   const date = pick(x => x.tagName === 'P' && x.textContent.startsWith('Dati del'));
@@ -678,16 +680,21 @@ function joinJars(J) {
 function movesCard(one) {
   const el = document.createElement('div'), s = data.config.slices[sel]; el.className = 'card mv';
   const mine = data.movements && data.movements.month === month ? data.movements.list : null;
+  const parts = s ? split(s, spentIn(month)) : []; let only = null;
   const sub = one && one.querySelector(':scope>.mut'), sum1 = one && one.querySelector('div>span:last-child');
-  el.innerHTML = `<div class="mvh"><div><b>${s ? esc(s.name) : 'Movimenti'}</b> <span class="mut">${s ? sum1.textContent : ''}</span>${sub ? `<div class="mut">${esc(sub.textContent)}</div>` : ''}</div>${s ? '<button class="btn" id="mvx">Mostra tutti</button>' : ''}${mine ? `<input type="text" id="mvq" placeholder="Cerca" aria-label="Cerca nei movimenti" value="${esc(query)}">` : ''}</div><div class="mvl" tabindex="0" role="region" aria-label="Elenco movimenti"></div>`;
+  el.innerHTML = `<div class="mvh"><div><b>${s ? esc(s.name) : 'Movimenti'}</b> <span class="mut">${s ? sum1.textContent : ''}</span>${sub ? `<div class="mut">${esc(sub.textContent)}</div>` : ''}</div>${s ? '<button class="btn" id="mvx">Mostra tutti</button>' : ''}${mine ? `<input type="text" id="mvq" placeholder="Cerca" aria-label="Cerca nei movimenti" value="${esc(query)}">` : ''}</div>${parts.length ? `<div class="chips">${parts.map(([c, v], i) => mine ? `<button data-c="${i}" aria-pressed="false">${esc(c)} <b>${eur(v)}</b></button>` : `<span>${esc(c)} <b>${eur(v)}</b></span>`).join('')}</div>` : ''}<div class="mvl" tabindex="0" role="region" aria-label="Elenco movimenti"></div>`;
   const L = el.querySelector('.mvl'), money = v => (v < 0 ? '+' : '') + Math.abs(v).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' €';
   const fill = () => {
     if (!mine) { L.innerHTML = '<p class="mut">I singoli movimenti ci sono solo per il mese in corso.</p>'; return; }
-    const q = query.trim().toLowerCase(), rows = mine.filter(t => (!s || s.cats.includes(t.category)) && (!q || (t.name + ' ' + t.category).toLowerCase().includes(q)));
+    const q = query.trim().toLowerCase(), rows = mine.filter(t => (!s || s.cats.includes(t.category)) && (!only || t.category === only) && (!q || (t.name + ' ' + t.category).toLowerCase().includes(q)));
     L.innerHTML = rows.map(t => { const z = data.config.slices.find(x => x.cats.includes(t.category)); return `<div class="row"><span class="mut d">${+t.date.slice(8)}/${+t.date.slice(5, 7)}</span><span class="n">${esc(t.name)}</span><span class="mut c"><span class="dot" style="background:${z ? esc(colorOf(z)) : 'var(--line)'}"></span>${esc(t.category)}</span><span class="v ${t.amount < 0 ? 'ok' : ''}">${money(t.amount)}</span></div>`; }).join('') || '<p class="mut">Nessun movimento.</p>';
   };
   fill();
   if (mine) el.querySelector('#mvq').oninput = e => { query = e.target.value; fill(); };
+  el.querySelectorAll('.chips button').forEach(b => b.onclick = () => {
+    const c = parts[+b.dataset.c][0]; only = only === c ? null : c; fill(); L.scrollTop = 0;
+    el.querySelectorAll('.chips button').forEach(x => x.setAttribute('aria-pressed', x === b && only !== null));
+  });
   if (s) el.querySelector('#mvx').onclick = () => { sel = -1; draw(); };
   return el;
 }
